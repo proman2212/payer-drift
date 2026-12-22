@@ -1,0 +1,203 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use payer_drift::detect::{Config, Drift, fmt_money};
+use payer_drift::{assets, ingest, model::Dataset, report, server, synth};
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "payer-drift",
+    version,
+    about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift scan --data ./remits\n  payer-drift export --data ./remits --out report.html"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct Source {
+    /// 835 files or directories to learn from (searched recursively).
+    #[arg(short, long = "data", value_name = "PATH")]
+    data: Vec<PathBuf>,
+    /// Use the built-in synthetic practice (the default when no --data is given).
+    #[arg(long)]
+    demo: bool,
+    /// Seed for the synthetic practice.
+    #[arg(long, default_value_t = 835, hide = true)]
+    seed: u64,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the dashboard on a local port.
+    Serve {
+        #[command(flatten)]
+        source: Source,
+        /// Address to bind. Loopback by default, since 835s contain PHI.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short, long, default_value_t = 7835)]
+        port: u16,
+    },
+    /// Print detected drifts to the terminal.
+    Scan {
+        #[command(flatten)]
+        source: Source,
+        /// Emit the full report as JSON instead.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a single self-contained HTML report (no server needed).
+    Export {
+        #[command(flatten)]
+        source: Source,
+        /// Output file.
+        #[arg(short, long, default_value = "payer-drift-report.html")]
+        out: PathBuf,
+    },
+    /// Write the synthetic demo practice as .835 files.
+    Demo {
+        /// Output directory.
+        #[arg(short, long, default_value = "demo-835")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 835, hide = true)]
+        seed: u64,
+    },
+}
+
+fn load(src: &Source) -> Result<Dataset> {
+    if src.demo || src.data.is_empty() {
+        if !src.demo {
+            eprintln!("  no --data given: using the synthetic demo practice (fictional payers)");
+        }
+        Ok(synth::demo_dataset(src.seed))
+    } else {
+        let ds = ingest::load_paths(&src.data)?;
+        if ds.lines.is_empty() {
+            eprintln!("  warning: no 835 service lines found under the given paths");
+        }
+        Ok(ds)
+    }
+}
+
+struct Paint(bool);
+
+impl Paint {
+    fn c(&self, code: &str, s: &str) -> String {
+        if self.0 {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+}
+
+fn print_drift(p: &Paint, d: &Drift) {
+    let (dot, label) = match d.severity {
+        "critical" => ("31", "CRITICAL"),
+        "high" => ("38;5;209", "HIGH"),
+        "medium" => ("33", "MEDIUM"),
+        "low" => ("37", "LOW"),
+        _ => ("32", "BETTER"),
+    };
+    let status = if d.status == "resolved" {
+        "  resolved"
+    } else {
+        ""
+    };
+    println!(
+        "  {} {}{}",
+        p.c(dot, "●"),
+        p.c(&format!("1;{dot}"), &format!("{label:<8}")),
+        p.c("2", status)
+    );
+    println!("    {}", p.c("1", &d.headline));
+    println!("    {}", p.c("2", &d.summary));
+    let p_text = if d.p_value < 1e-12 {
+        "p < 1e-12".to_string()
+    } else {
+        format!("p = {:.1e}", d.p_value)
+    };
+    println!("    {}  ·  onset {}  ·  {p_text}", d.impact_label, d.onset);
+    println!();
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Serve { source, host, port } => {
+            let ds = load(&source)?;
+            let addr: SocketAddr = format!("{host}:{port}")
+                .parse()
+                .context("invalid --host/--port")?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(server::serve(ds, addr, source.seed))?;
+        }
+        Cmd::Scan { source, json } => {
+            let ds = load(&source)?;
+            let rep = report::build(&ds, &Config::default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            let p =
+                Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+            println!();
+            println!(
+                "  {}  {} files · {} claims · {} lines · {} payers",
+                p.c("1", "Payer Drift"),
+                rep.meta.files,
+                rep.meta.claims,
+                rep.meta.lines,
+                rep.meta.payers
+            );
+            if let (Some(a), Some(b)) = (rep.meta.first_date, rep.meta.last_date) {
+                println!("  {}", p.c("2", &format!("learned from {a} to {b}")));
+            }
+            println!();
+            if rep.drifts.is_empty() {
+                println!(
+                    "  {} every payer is behaving like its own history.\n",
+                    p.c("32", "●")
+                );
+            }
+            for d in &rep.drifts {
+                print_drift(&p, d);
+            }
+            if rep.kpis.active > 0 {
+                println!(
+                    "  {} active · {} / month at risk · {} delayed in A/R\n",
+                    rep.kpis.active,
+                    fmt_money(rep.kpis.monthly_at_risk),
+                    fmt_money(rep.kpis.ar_delayed)
+                );
+            }
+        }
+        Cmd::Export { source, out } => {
+            let ds = load(&source)?;
+            let rep = report::build(&ds, &Config::default());
+            let html = assets::standalone_html(&serde_json::to_string(&rep)?);
+            std::fs::write(&out, html).with_context(|| format!("writing {}", out.display()))?;
+            println!("wrote {} ({} drifts)", out.display(), rep.drifts.len());
+        }
+        Cmd::Demo { out, seed } => {
+            std::fs::create_dir_all(&out)?;
+            let files = synth::generate(seed);
+            for f in &files {
+                std::fs::write(out.join(&f.name), &f.content)?;
+            }
+            println!(
+                "wrote {} synthetic 835 files to {}",
+                files.len(),
+                out.display()
+            );
+        }
+    }
+    Ok(())
+}

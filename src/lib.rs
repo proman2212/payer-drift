@@ -1,0 +1,14 @@
+//! Payer Drift learns each payer's normal remittance behavior from 835 files
+//! and flags the moment it changes.
+
+pub mod assets;
+pub mod codes;
+pub mod detect;
+pub mod era;
+pub mod ingest;
+pub mod model;
+pub mod report;
+pub mod server;
+pub mod stats;
+pub mod synth;
+pub mod x12;

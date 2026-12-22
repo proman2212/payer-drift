@@ -1,0 +1,659 @@
+//! Deterministic synthetic 835 generator for demos and tests.
+//!
+//! It simulates a fictional orthopedics and physical-therapy group paid by six
+//! fictional payers over about 20 months, writes genuine X12 835 text, and
+//! plants six known behavior changes on top of realistic noise. Every payer
+//! name, identifier and patient here is invented.
+
+use crate::era::parse_835;
+use crate::model::Dataset;
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// (group, CARC, optional RARC) for a planted or background denial.
+type DenialPick = (&'static str, &'static str, Option<&'static str>);
+
+pub struct SynthFile {
+    pub name: String,
+    pub content: String,
+}
+
+struct PayerSpec {
+    name: &'static str,
+    id: &'static str,
+    tax: &'static str,
+    weight: f64,
+    fee: f64,
+    days: &'static [Weekday],
+    biweekly_anchor: Option<NaiveDate>,
+    lag: f64,
+    method: &'static str,
+    filing: &'static str,
+    copay: f64,
+    coins_share: f64,
+    deductible: bool,
+}
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+}
+
+const START: (i32, u32, u32) = (2025, 4, 1);
+const LAST_DOS: (i32, u32, u32) = (2026, 12, 11);
+const LAST_REMIT: (i32, u32, u32) = (2026, 12, 18);
+
+/// The planted behavior changes, documented so tests can assert on them.
+pub mod planted {
+    use super::d;
+    use chrono::NaiveDate;
+    /// Meridian Mutual starts bundling 97110 into 97140 (CO-97).
+    pub fn meridian_co97() -> NaiveDate {
+        d(2026, 3, 3)
+    }
+    /// Aurora Health Partners' fee schedule cut on 99214, by date of service.
+    pub fn aurora_fee_cut() -> NaiveDate {
+        d(2026, 7, 1)
+    }
+    /// Tidewater stops frequency denials (CO-151) on 97530.
+    pub fn tidewater_fix() -> NaiveDate {
+        d(2026, 7, 10)
+    }
+    /// Summit Shield front-end glitch: CO-16 on whole claims, then fixed.
+    pub fn summit_glitch() -> (NaiveDate, NaiveDate) {
+        (d(2026, 9, 22), d(2026, 10, 27))
+    }
+    /// Northwind Health payment slowdown begins for claims due after this date.
+    pub fn northwind_slowdown() -> NaiveDate {
+        d(2026, 10, 14)
+    }
+    /// Cobalt adds 73721 to its prior-authorization list (CO-197).
+    pub fn cobalt_auth() -> NaiveDate {
+        d(2026, 10, 7)
+    }
+}
+
+fn payers() -> Vec<PayerSpec> {
+    use Weekday::*;
+    vec![
+        PayerSpec {
+            name: "MERIDIAN MUTUAL",
+            id: "MRDN1",
+            tax: "1999990001",
+            weight: 0.22,
+            fee: 1.18,
+            days: &[Tue],
+            biweekly_anchor: None,
+            lag: 14.0,
+            method: "ACH",
+            filing: "CI",
+            copay: 30.0,
+            coins_share: 0.55,
+            deductible: true,
+        },
+        PayerSpec {
+            name: "AURORA HEALTH PARTNERS",
+            id: "AURHP",
+            tax: "1999990002",
+            weight: 0.20,
+            fee: 1.25,
+            days: &[Mon, Thu],
+            biweekly_anchor: None,
+            lag: 12.0,
+            method: "ACH",
+            filing: "CI",
+            copay: 25.0,
+            coins_share: 0.5,
+            deductible: true,
+        },
+        PayerSpec {
+            name: "NORTHWIND HEALTH",
+            id: "NWHLT",
+            tax: "1999990003",
+            weight: 0.18,
+            fee: 1.10,
+            days: &[Wed],
+            biweekly_anchor: None,
+            lag: 16.0,
+            method: "ACH",
+            filing: "HM",
+            copay: 35.0,
+            coins_share: 0.4,
+            deductible: true,
+        },
+        PayerSpec {
+            name: "SUMMIT SHIELD",
+            id: "SMMT7",
+            tax: "1999990004",
+            weight: 0.15,
+            fee: 1.30,
+            days: &[Tue, Fri],
+            biweekly_anchor: None,
+            lag: 18.0,
+            method: "ACH",
+            filing: "CI",
+            copay: 40.0,
+            coins_share: 0.6,
+            deductible: true,
+        },
+        PayerSpec {
+            name: "COBALT LIFE & HEALTH",
+            id: "CBLT2",
+            tax: "1999990005",
+            weight: 0.14,
+            fee: 1.15,
+            days: &[Wed],
+            biweekly_anchor: None,
+            lag: 21.0,
+            method: "CHK",
+            filing: "CI",
+            copay: 30.0,
+            coins_share: 0.5,
+            deductible: true,
+        },
+        PayerSpec {
+            name: "TIDEWATER MEDICAID PLAN",
+            id: "TDWMC",
+            tax: "1999990006",
+            weight: 0.14,
+            fee: 0.78,
+            days: &[Fri],
+            biweekly_anchor: Some(d(2025, 4, 4)),
+            lag: 28.0,
+            method: "ACH",
+            filing: "MC",
+            copay: 0.0,
+            coins_share: 0.0,
+            deductible: false,
+        },
+    ]
+}
+
+/// (billed per unit, reference allowed per unit)
+fn fee(code: &str) -> (f64, f64) {
+    match code {
+        "99204" => (285.0, 167.0),
+        "99213" => (165.0, 92.0),
+        "99214" => (230.0, 131.0),
+        "20610" => (175.0, 63.0),
+        "J3301" => (12.0, 1.85),
+        "73030" => (95.0, 36.0),
+        "73562" => (110.0, 42.0),
+        "73721" => (1150.0, 215.0),
+        "97161" => (190.0, 104.0),
+        "97110" => (62.0, 30.0),
+        "97140" => (58.0, 28.0),
+        "97112" => (66.0, 34.0),
+        "97530" => (72.0, 37.0),
+        _ => (100.0, 50.0),
+    }
+}
+
+fn is_em(code: &str) -> bool {
+    code.starts_with("992")
+}
+
+fn is_therapy(code: &str) -> bool {
+    code.starts_with("971") || code.starts_with("975")
+}
+
+struct LineDraft {
+    code: &'static str,
+    mods: Vec<&'static str>,
+    units: f64,
+}
+
+struct ClaimDraft {
+    pcn: String,
+    payer_claim_id: String,
+    member: String,
+    seq: usize,
+    dos: NaiveDate,
+    received: NaiveDate,
+    lines: Vec<LineDraft>,
+}
+
+struct Rand(ChaCha8Rng);
+
+impl Rand {
+    fn u(&mut self) -> f64 {
+        self.0.random::<f64>()
+    }
+    fn chance(&mut self, p: f64) -> bool {
+        self.u() < p
+    }
+    fn normal(&mut self) -> f64 {
+        let u1 = self.u().max(1e-12);
+        let u2 = self.u();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        self.0.random_range(lo..=hi)
+    }
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.0.random_range(0..xs.len())]
+    }
+}
+
+fn next_remit(p: &PayerSpec, from: NaiveDate) -> NaiveDate {
+    let mut day = from;
+    loop {
+        let ok = match p.biweekly_anchor {
+            Some(a) => (day - a).num_days().rem_euclid(14) == 0,
+            None => p.days.contains(&day.weekday()),
+        };
+        if ok {
+            return day;
+        }
+        day += Duration::days(1);
+    }
+}
+
+fn encounter(r: &mut Rand) -> Vec<LineDraft> {
+    let l = |code, mods: Vec<&'static str>, units| LineDraft { code, mods, units };
+    let x = r.u();
+    let mut out = Vec::new();
+    if x < 0.44 {
+        // Physical-therapy follow-up visit.
+        let mut m110 = vec!["GP"];
+        if r.chance(0.07) {
+            m110.push("59");
+        }
+        out.push(l("97110", m110, r.range(2, 3) as f64));
+        if r.chance(0.85) {
+            out.push(l("97140", vec!["GP"], r.range(1, 2) as f64));
+        }
+        if r.chance(0.3) {
+            out.push(l("97112", vec!["GP"], 1.0));
+        }
+        if r.chance(0.4) {
+            out.push(l("97530", vec!["GP"], r.range(1, 2) as f64));
+        }
+    } else if x < 0.50 {
+        out.push(l("97161", vec!["GP"], 1.0));
+        if r.chance(0.7) {
+            out.push(l("97110", vec!["GP"], r.range(1, 2) as f64));
+        }
+    } else if x < 0.80 {
+        let em = if r.chance(0.55) { "99213" } else { "99214" };
+        let inj = r.chance(0.18);
+        out.push(l(em, if inj { vec!["25"] } else { vec![] }, 1.0));
+        if inj {
+            out.push(l("20610", vec![*r.pick(&["RT", "LT"])], 1.0));
+            out.push(l("J3301", vec![], 4.0));
+        }
+        if r.chance(0.15) {
+            out.push(l(*r.pick(&["73030", "73562"]), vec![], 1.0));
+        }
+    } else if x < 0.88 {
+        out.push(l("99204", vec![], 1.0));
+        if r.chance(0.5) {
+            out.push(l(*r.pick(&["73030", "73562"]), vec![], 1.0));
+        }
+    } else {
+        out.push(l("73721", vec![*r.pick(&["RT", "LT"])], 1.0));
+    }
+    out
+}
+
+fn amt(v: f64) -> String {
+    let s = format!("{v:.2}");
+    s.strip_suffix(".00").map(str::to_string).unwrap_or(s)
+}
+
+fn deductible_chance(dos: NaiveDate) -> f64 {
+    match dos.month() {
+        1 => 0.45,
+        2 => 0.35,
+        3 => 0.25,
+        4 => 0.15,
+        _ => 0.07,
+    }
+}
+
+/// A claim after adjudication, ready to be written.
+struct Adjudicated {
+    draft: ClaimDraft,
+    status: u8,
+    charge: f64,
+    paid: f64,
+    pr: f64,
+    svc: Vec<String>,
+}
+
+pub fn generate(seed: u64) -> Vec<SynthFile> {
+    let mut r = Rand(ChaCha8Rng::seed_from_u64(seed));
+    let specs = payers();
+    let start = d(START.0, START.1, START.2);
+    let last_dos = d(LAST_DOS.0, LAST_DOS.1, LAST_DOS.2);
+    let last_remit = d(LAST_REMIT.0, LAST_REMIT.1, LAST_REMIT.2);
+    let total_w: f64 = specs.iter().map(|p| p.weight).sum();
+
+    // remit date → payer index → claims
+    let mut book: BTreeMap<(usize, NaiveDate), Vec<Adjudicated>> = BTreeMap::new();
+    let mut seq = 0usize;
+    let mut day = start;
+    while day <= last_dos {
+        if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+            day += Duration::days(1);
+            continue;
+        }
+        let n = (48.0 + 6.0 * r.normal()).round().max(24.0) as usize;
+        for _ in 0..n {
+            seq += 1;
+            // Pick payer.
+            let mut x = r.u() * total_w;
+            let mut pi = 0;
+            for (i, p) in specs.iter().enumerate() {
+                if x < p.weight {
+                    pi = i;
+                    break;
+                }
+                x -= p.weight;
+            }
+            let p = &specs[pi];
+            let lines = encounter(&mut r);
+            let draft = ClaimDraft {
+                pcn: format!("NS{}-{:06}", day.format("%y"), seq),
+                payer_claim_id: format!(
+                    "{}{}{:07}",
+                    &p.id[..2],
+                    day.format("%y%j"),
+                    r.range(0, 9_999_999)
+                ),
+                member: format!("ZZ{:08}", r.range(0, 99_999_999)),
+                seq,
+                dos: day,
+                received: day + Duration::days(r.range(1, 4)),
+                lines,
+            };
+            // Payment timing.
+            let lag = (p.lag * (0.28 * r.normal()).exp()).max(6.0).round() as i64;
+            let mut remit = next_remit(p, day + Duration::days(lag));
+            if p.id == "NWHLT" && remit >= planted::northwind_slowdown() {
+                remit = next_remit(p, remit + Duration::days(r.range(10, 26)));
+            }
+            if remit > last_remit {
+                continue;
+            }
+            let adj = adjudicate(&mut r, p, draft, remit);
+            book.entry((pi, remit)).or_default().push(adj);
+        }
+        day += Duration::days(1);
+    }
+
+    let mut files = Vec::new();
+    let mut ctrl = 100_000u32;
+    for ((pi, remit), claims) in book {
+        ctrl += 1;
+        let p = &specs[pi];
+        let content = write_835(p, remit, ctrl, &claims);
+        files.push(SynthFile {
+            name: format!("{}_{}_{}.835", p.id, remit.format("%Y%m%d"), ctrl),
+            content,
+        });
+    }
+    files
+}
+
+fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) -> Adjudicated {
+    let has_97140 = draft.lines.iter().any(|l| l.code == "97140");
+    let (sg0, sg1) = planted::summit_glitch();
+    let claim_glitch = p.id == "SMMT7" && remit >= sg0 && remit < sg1 && r.chance(0.21);
+    let deductible_hit = p.deductible && r.chance(deductible_chance(draft.dos));
+    let mut deductible_left = if deductible_hit {
+        r.range(60, 400) as f64
+    } else {
+        0.0
+    };
+    let coins = r.chance(p.coins_share);
+    let mut copay_used = false;
+
+    let mut svc = Vec::new();
+    let (mut charge_t, mut paid_t, mut pr_t) = (0.0, 0.0, 0.0);
+    let mut denied_all = true;
+    for (ln, line) in draft.lines.iter().enumerate() {
+        let (bill_u, ref_u) = fee(line.code);
+        let charge = (bill_u * line.units * 100.0).round() / 100.0;
+        let mut allowed_u = ref_u * p.fee * (1.0 + 0.012 * r.normal());
+        if p.id == "AURHP" && line.code == "99214" && draft.dos >= planted::aurora_fee_cut() {
+            allowed_u *= 0.885;
+        }
+        let allowed = ((allowed_u * line.units * 100.0).round() / 100.0).min(charge);
+
+        // Denial decision: at most one reason per line.
+        let mut denial: Option<(&str, &str, Option<&str>)> = None;
+        let code = line.code;
+        if claim_glitch {
+            denial = Some(("CO", "16", Some("MA130")));
+        } else if p.id == "MRDN1" && code == "97110" && remit >= planted::meridian_co97() {
+            let distinct = line.mods.contains(&"59");
+            let pr = if has_97140 && !distinct { 0.44 } else { 0.03 };
+            if r.chance(pr) {
+                denial = Some(("CO", "97", Some("M15")));
+            }
+        } else if p.id == "CBLT2" && code == "73721" && remit >= planted::cobalt_auth() {
+            if r.chance(0.7) {
+                denial = Some(("CO", "197", Some("M62")));
+            }
+        } else if p.id == "TDWMC" && code == "97530" {
+            let pr = if remit >= planted::tidewater_fix() {
+                0.01
+            } else {
+                0.26
+            };
+            if r.chance(pr) {
+                denial = Some(("CO", "151", Some("N362")));
+            }
+        }
+        if denial.is_none() {
+            let x = r.u();
+            let therapy = is_therapy(code);
+            let mut acc = 0.0;
+            let table: [(f64, DenialPick); 9] = [
+                (
+                    0.010,
+                    ("CO", "16", Some(if r.chance(0.5) { "N290" } else { "M51" })),
+                ),
+                (0.005, ("CO", "18", None)),
+                (0.002, ("CO", "29", None)),
+                (
+                    if therapy { 0.012 } else { 0.005 },
+                    ("CO", "50", Some("N115")),
+                ),
+                (
+                    if code == "97140" || code == "97530" || code == "97110" {
+                        0.012
+                    } else {
+                        0.0
+                    },
+                    ("CO", "97", Some("M15")),
+                ),
+                (
+                    if code == "73721" && (p.id == "AURHP" || p.id == "NWHLT") {
+                        0.03
+                    } else {
+                        0.0
+                    },
+                    ("CO", "197", Some("M62")),
+                ),
+                (if therapy { 0.004 } else { 0.0 }, ("CO", "119", None)),
+                (0.003, ("CO", "236", None)),
+                (0.003, ("PR", "204", None)),
+            ];
+            for (pr, reason) in table {
+                acc += pr;
+                if x < acc {
+                    denial = Some(reason);
+                    break;
+                }
+            }
+        }
+
+        let mut s = String::new();
+        let mods = if line.mods.is_empty() {
+            String::new()
+        } else {
+            format!(":{}", line.mods.join(":"))
+        };
+        let units = if line.units != 1.0 {
+            amt(line.units)
+        } else {
+            String::new()
+        };
+        let dos = draft.dos.format("%Y%m%d");
+        charge_t += charge;
+        if let Some((g, reason, rarc)) = denial {
+            let _ = write!(
+                s,
+                "SVC*HC:{code}{mods}*{}*0**{units}~\nDTM*472*{dos}~\nCAS*{g}*{reason}*{}~\nREF*6R*{}~\n",
+                amt(charge),
+                amt(charge),
+                ln + 1
+            );
+            if g == "PR" {
+                pr_t += charge;
+            }
+            if let Some(rc) = rarc {
+                let _ = writeln!(s, "LQ*HE*{rc}~");
+            }
+        } else {
+            denied_all = false;
+            let mut pr = Vec::new();
+            let mut remaining = allowed;
+            if is_em(code) && p.copay > 0.0 && !copay_used {
+                let c = p.copay.min(remaining);
+                copay_used = true;
+                remaining -= c;
+                pr.push(("3", c));
+            }
+            if deductible_left > 0.0 && remaining > 0.0 {
+                let c = deductible_left.min(remaining);
+                deductible_left -= c;
+                remaining -= c;
+                pr.push(("1", (c * 100.0).round() / 100.0));
+            }
+            if coins && !is_em(code) && remaining > 0.0 {
+                let c = (remaining * 0.2 * 100.0).round() / 100.0;
+                pr.push(("2", c));
+            }
+            let pr_sum: f64 = pr.iter().map(|x| x.1).sum();
+            let paid = ((allowed - pr_sum) * 100.0).round() / 100.0;
+            paid_t += paid;
+            pr_t += pr_sum;
+            let co45 = ((charge - allowed) * 100.0).round() / 100.0;
+            let _ = write!(
+                s,
+                "SVC*HC:{code}{mods}*{}*{}**{units}~\nDTM*472*{dos}~\n",
+                amt(charge),
+                amt(paid)
+            );
+            if co45 > 0.0 {
+                let _ = writeln!(s, "CAS*CO*45*{}~", amt(co45));
+            }
+            if !pr.is_empty() {
+                let triples: Vec<String> = pr
+                    .iter()
+                    .map(|(c, v)| format!("{c}*{}*", amt(*v)))
+                    .collect();
+                let joined = triples.join("*");
+                let _ = writeln!(s, "CAS*PR*{}~", joined.trim_end_matches('*'));
+            }
+            let _ = write!(s, "REF*6R*{}~\nAMT*B6*{}~\n", ln + 1, amt(allowed));
+        }
+        svc.push(s);
+    }
+    Adjudicated {
+        status: if denied_all { 4 } else { 1 },
+        draft,
+        charge: charge_t,
+        paid: paid_t,
+        pr: pr_t,
+        svc,
+    }
+}
+
+fn write_835(p: &PayerSpec, remit: NaiveDate, ctrl: u32, claims: &[Adjudicated]) -> String {
+    let total: f64 = claims.iter().map(|c| c.paid).sum();
+    let date = remit.format("%Y%m%d").to_string();
+    let yymmdd = remit.format("%y%m%d").to_string();
+    let mut body = String::new();
+    let trace = format!("{}{}", if p.method == "CHK" { "CHK" } else { "EFT" }, ctrl);
+    if p.method == "CHK" {
+        let _ = writeln!(body, "BPR*C*{}*C*CHK************{date}~", amt(total));
+    } else {
+        let _ = writeln!(
+            body,
+            "BPR*I*{}*C*ACH*CCP*01*999999999*DA*000000001*{}**01*999999999*DA*000000002*{date}~",
+            amt(total),
+            p.tax
+        );
+    }
+    let _ = writeln!(body, "TRN*1*{trace}*1{}~", p.tax);
+    let _ = writeln!(
+        body,
+        "DTM*405*{}~",
+        (remit - Duration::days(1)).format("%Y%m%d")
+    );
+    let _ = writeln!(body, "N1*PR*{}*XV*{}~", p.name, p.id);
+    let _ = writeln!(body, "REF*2U*{}~", p.id);
+    let _ = writeln!(body, "N1*PE*NORTHSTAR ORTHOPEDICS & PT*XX*1234567893~");
+    let _ = writeln!(body, "LX*1~");
+    for c in claims {
+        let _ = writeln!(
+            body,
+            "CLP*{}*{}*{}*{}*{}*{}*{}*11*1~",
+            c.draft.pcn,
+            c.status,
+            amt(c.charge),
+            amt(c.paid),
+            amt(c.pr),
+            p.filing,
+            c.draft.payer_claim_id
+        );
+        let _ = writeln!(
+            body,
+            "NM1*QC*1*DEMO*PATIENT{}****MI*{}~",
+            c.draft.seq, c.draft.member
+        );
+        let _ = writeln!(body, "DTM*050*{}~", c.draft.received.format("%Y%m%d"));
+        let _ = writeln!(body, "DTM*232*{}~", c.draft.dos.format("%Y%m%d"));
+        let _ = writeln!(body, "DTM*233*{}~", c.draft.dos.format("%Y%m%d"));
+        for s in &c.svc {
+            body.push_str(s);
+        }
+    }
+    let seg_count = body.matches('~').count() + 2; // + ST and SE
+    let mut out = String::with_capacity(body.len() + 400);
+    let _ = writeln!(
+        out,
+        "ISA*00*          *00*          *ZZ*{:<15}*ZZ*{:<15}*{yymmdd}*0600*^*00501*{:09}*0*P*:~",
+        p.id, "NORTHSTARORTHO", ctrl
+    );
+    let _ = writeln!(
+        out,
+        "GS*HP*{}*NORTHSTARORTHO*{date}*0600*{ctrl}*X*005010X221A1~",
+        p.id
+    );
+    let _ = writeln!(out, "ST*835*0001~");
+    out.push_str(&body);
+    let _ = writeln!(out, "SE*{seg_count}*0001~");
+    let _ = writeln!(out, "GE*1*{ctrl}~");
+    let _ = writeln!(out, "IEA*1*{ctrl:09}~");
+    out
+}
+
+/// Generate and parse the demo practice into a dataset.
+pub fn demo_dataset(seed: u64) -> Dataset {
+    let mut ds = Dataset::new("Synthetic demo: Northstar Orthopedics & PT (fictional)");
+    ds.synthetic = true;
+    for f in generate(seed) {
+        match parse_835(&f.content) {
+            Ok(parsed) => ds.add_file(&f.name, f.content.len(), parsed),
+            Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
+        }
+    }
+    ds
+}

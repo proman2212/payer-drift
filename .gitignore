@@ -1,0 +1,8 @@
+/target
+/demo-835
+payer-drift-report.html
+# Real remittances contain PHI: keep them out of the repository.
+*.835
+*.era
+!examples/*.835
+.DS_Store
