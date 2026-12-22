@@ -1425,7 +1425,7 @@ function dataPage() {
 
   // Intake: drop zone and the two accepted formats.
   const progress = el("i", {});
-  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV · as many files as you like" : "This copy is a saved snapshot and can’t read files.");
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
   const ui = { status, progress, dz: null };
   const pick = (folder) => {
     const input = el("input", { type: "file", multiple: true, style: { display: "none" }, onchange: (e) => { addFiles([...e.target.files], ui, folder); input.remove(); } });
@@ -1447,7 +1447,7 @@ function dataPage() {
     status,
     canRead
       ? el("div", { class: "btn-row" }, el("button", { class: "btn primary", type: "button", onclick: () => pick(false) }, icon("file", "i sm"), "Choose files"), el("button", { class: "btn", type: "button", onclick: () => pick(true) }, icon("folder", "i sm"), "Choose a folder"))
-      : el("p", { class: "muted" }, "Open the live demo, or run ", el("code", {}, "payer-drift serve"), " on your computer."),
+      : el("p", { class: "muted" }, "Open the ", el("a", { href: LIVE_DEMO_URL, target: "_blank", rel: "noopener" }, "live demo"), ", or run ", el("code", {}, "payer-drift serve"), " on your computer."),
     el("div", { class: "progress" }, progress),
   );
   ui.dz = dz;
@@ -1632,6 +1632,7 @@ async function ingestServer(files, ui) {
 }
 
 const ENGINE_URL = "engine.wasm";
+const LIVE_DEMO_URL = "https://proman2212.github.io/payer-drift/#/data";
 let enginePromise = null;
 
 // The detection engine, compiled from the same Rust code as the server.
@@ -1676,7 +1677,10 @@ async function probeEngine() {
   let found = false;
   if (location.protocol !== "file:") {
     try {
+      // The file must exist, and the page must be allowed to compile
+      // WebAssembly (some sandboxes forbid it): try an empty module.
       found = (await fetch(ENGINE_URL, { method: "HEAD", cache: "no-store" })).ok;
+      if (found) await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
     } catch {
       found = false;
     }
