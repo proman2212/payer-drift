@@ -1,17 +1,17 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use payer_drift::detect::{Config, Drift, fmt_money};
-use payer_drift::{assets, ingest, model::Dataset, report, server, synth};
+use payer_drift::{assets, era, ingest, model::Dataset, report, server, synth};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
     name = "payer-drift",
     version,
     about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
-    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift scan --data ./remits\n  payer-drift export --data ./remits --out report.html"
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -61,11 +61,29 @@ enum Cmd {
     },
     /// Write the synthetic demo practice as .835 files.
     Demo {
-        /// Output directory.
+        /// Output directory (or file, with --csv).
         #[arg(short, long, default_value = "demo-835")]
         out: PathBuf,
+        /// Write one CSV in the Payer Drift template instead of 835 files.
+        #[arg(long)]
+        csv: bool,
         #[arg(long, default_value_t = 835, hide = true)]
         seed: u64,
+    },
+    /// Convert 835 files into one CSV in the Payer Drift template
+    Convert {
+        /// 835 files or directories (searched recursively).
+        #[arg(short, long = "data", value_name = "PATH", required = true)]
+        data: Vec<PathBuf>,
+        /// Output CSV file.
+        #[arg(short, long, default_value = "remittance-lines.csv")]
+        out: PathBuf,
+    },
+    /// Write the blank CSV template, with example rows, to fill in
+    Template {
+        /// Output CSV file.
+        #[arg(short, long, default_value = "payer-drift-template.csv")]
+        out: PathBuf,
     },
 }
 
@@ -150,9 +168,10 @@ fn main() -> Result<()> {
                 Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
             println!();
             println!(
-                "  {}  {} files · {} claims · {} lines · {} payers",
+                "  {}  {} file{} · {} claims · {} lines · {} payers",
                 p.c("1", "Payer Drift"),
                 rep.meta.files,
+                if rep.meta.files == 1 { "" } else { "s" },
                 rep.meta.claims,
                 rep.meta.lines,
                 rep.meta.payers
@@ -186,7 +205,62 @@ fn main() -> Result<()> {
             std::fs::write(&out, html).with_context(|| format!("writing {}", out.display()))?;
             println!("wrote {} ({} drifts)", out.display(), rep.drifts.len());
         }
-        Cmd::Demo { out, seed } => {
+        Cmd::Demo {
+            out,
+            csv: true,
+            seed,
+        } => {
+            let out = if out == Path::new("demo-835") {
+                PathBuf::from("demo-practice.csv")
+            } else {
+                out
+            };
+            let rems: Vec<_> = synth::generate(seed)
+                .iter()
+                .filter_map(|f| era::parse_835(&f.content).ok())
+                .flat_map(|p| p.remittances)
+                .collect();
+            let text = payer_drift::csv::to_csv(&rems);
+            std::fs::write(&out, &text)?;
+            println!(
+                "wrote {} service lines from the synthetic practice to {}",
+                text.lines().count() - 1,
+                out.display()
+            );
+        }
+        Cmd::Convert { data, out } => {
+            let mut rems = Vec::new();
+            let mut files = 0;
+            for path in ingest::list_files(&data)? {
+                let text = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
+                if payer_drift::csv::is_template(&text) {
+                    continue;
+                }
+                match era::parse_835(&text) {
+                    Ok(p) if !p.remittances.is_empty() => {
+                        files += 1;
+                        rems.extend(p.remittances);
+                    }
+                    _ => eprintln!("  skipped {}: not an 835", path.display()),
+                }
+            }
+            let text = payer_drift::csv::to_csv(&rems);
+            std::fs::write(&out, &text)?;
+            println!(
+                "wrote {} service lines from {files} files to {}",
+                text.lines().count() - 1,
+                out.display()
+            );
+        }
+        Cmd::Template { out } => {
+            std::fs::write(&out, payer_drift::csv::TEMPLATE)?;
+            println!("wrote the CSV template to {}", out.display());
+        }
+        Cmd::Demo {
+            out,
+            csv: false,
+            seed,
+        } => {
             std::fs::create_dir_all(&out)?;
             let files = synth::generate(seed);
             for f in &files {

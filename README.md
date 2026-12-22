@@ -6,6 +6,8 @@
 
 *"Meridian Mutual began denying 97110 with CO-97 on March 3, 2026."*
 
+**[Live demo](https://proman2212.github.io/payer-drift/)** · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
+
 [![CI](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-2024_edition-b7410e)
 ![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6)
@@ -18,9 +20,9 @@
 
 Payers change their rules without telling you. A bundling edit, a new prior-auth list, a fee schedule update, a claims system migration. You find out weeks later, when the A/R report looks wrong.
 
-Payer Drift reads the 835 ERA files you already receive, learns each payer's normal behavior (denial patterns per procedure and reason code, allowed amounts, days to pay, payment rhythm) and flags the date that behavior broke. Each alert is a plain sentence, the evidence behind it, the money involved and what to do next.
+Payer Drift reads the 835 ERA files you already receive (or a CSV export from your billing system), learns each payer's normal behavior (denial patterns per procedure and reason code, allowed amounts, days to pay, payment rhythm) and flags the date that behavior broke. Each alert is a plain sentence, the evidence behind it, the money involved and what to do next.
 
-It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere.
+It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere. The same engine is also compiled to WebAssembly, so the [live demo](https://proman2212.github.io/payer-drift/) can read your own files inside the browser tab without uploading them.
 
 ## What it finds
 
@@ -73,17 +75,51 @@ cargo run --release -- serve --demo
 
 Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practice with six payers, 20 months, 659 remittance files and about 40,000 service lines. Every alert you see was planted in the generator, so you can check them against the truth in [`src/synth.rs`](src/synth.rs).
 
-### With your own remittances
+## Use your own data
 
-Point it at a folder of 835 files (any of `.835 .edi .era .x12 .txt .dat`, nested folders are fine):
+Payer Drift reads two kinds of file, and you can mix them:
 
-```bash
-cargo run --release -- serve --data ./remits
-```
+| You have | Use |
+|---|---|
+| **835 / ERA files** from your clearinghouse or payer portals | Any of `.835 .edi .era .x12 .txt .dat`, one file or thousands, nested folders are fine |
+| **No 835s**, but your billing system can export payment detail | The **CSV template**: one row per service line ([`examples/template.csv`](examples/template.csv)) |
 
-Or open the demo and drag files onto the **Data** page: the first real upload replaces the demo data.
+<img src="docs/data-dark.webp" alt="Data page: drop 835s or a CSV, or choose a folder; the CSV template with download and a column guide; files are read in the browser and never uploaded" width="100%">
 
-Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better.
+There are three ways to load them:
+
+1. **In the browser, nothing installed.** Open the [live demo](https://proman2212.github.io/payer-drift/), go to **Data & method** and drop your files or a folder. The engine runs inside the tab as WebAssembly: the files are read on your device and never uploaded. Reload the page to clear them.
+2. **On your computer.** `cargo run --release -- serve --data ./remits` (a folder of 835s, a CSV, or both), or start with `--demo` and drop files on the Data page. They go only to the local server on `127.0.0.1`.
+3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts.
+
+Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better. With less, the dashboard shows what it has read and says it is still learning rather than guessing.
+
+### The CSV template
+
+Download it from the Data page, run `payer-drift template`, or copy [`examples/template.csv`](examples/template.csv). The example rows show a paid line, a contractual adjustment, a denial with CO-97 and a denied claim.
+
+| Column | Needed | Example | What it's for |
+|---|---|---|---|
+| `payer_name` | **Required** | `Meridian Mutual` | The insurer. Rows with the same payer are learned together. |
+| `payer_id` | Optional | `MRDN1` | Keeps payers apart when names vary. |
+| `paid_date` | **Required** | `2026-03-10` | Check or EFT date. Changes are dated by it. |
+| `payment_method` | Optional | `ACH` | ACH, CHK, VCC or NON. |
+| `claim_id` | Recommended | `NS26-010825` | Lines with the same claim_id and paid_date form one claim. |
+| `payer_claim_id` | Optional | `MR260412065402` | The payer's claim number, shown on evidence rows. |
+| `claim_status` | Optional | `1` | 1 processed, 4 denied, 22 reversal, or words such as *paid*, *denied*, *reversed*. |
+| `date_of_service` | Recommended | `2026-02-10` | Needed for days to pay and fee schedule changes. |
+| `procedure_code` | **Required** | `97110` | CPT or HCPCS. Blank for a claim-level row. |
+| `modifiers` | Optional | `GP` | Several separated by spaces or semicolons; `modifier_1` to `modifier_4` columns are combined. |
+| `units` | Optional | `2` | Blank means 1. Allowed amounts are compared per unit. |
+| `billed` | **Required** | `186.00` | Charge for the line. |
+| `allowed` | Optional | `132.06` | If blank, worked out as paid plus patient responsibility. |
+| `paid` | **Required** | `105.65` | What the payer paid: `0` for a denial. |
+| `adjustments` | Recommended | `CO-45 99.94; PR-2 26.41` | Group and reason codes with amounts. A code without an amount gets the unpaid balance. This is what denial alerts are built from. |
+| `remarks` | Optional | `M15` | Remark codes (RARC), separated by semicolons. |
+
+You rarely need to rename anything. Column order doesn't matter, and common export headers are recognized (`Payer`, `Check Date`, `CPT`, `Charge Amount`, `Paid Amount`, `CARC`, `Modifier 1` and many more). Comma, semicolon, tab and pipe separated files all work, as do dates like `2026-03-10`, `03/10/2026`, `10-Mar-2026` or Excel serial numbers, and amounts like `$1,250.00` or `(10.00)`. Rows that can't be read are skipped and listed under *Reading notes* on the Data page.
+
+Already have 835s and want a spreadsheet? `payer-drift convert --data ./remits` writes them out in this template, one row per service line.
 
 ### Without a server
 
@@ -136,6 +172,7 @@ Remittances contain PHI. Payer Drift is built to keep it where it is:
 - **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export.
 - **Everything runs locally.** The server binds to `127.0.0.1` by default and warns if you bind anything else. There is no telemetry, no CDN and no external request: fonts, scripts and styles are compiled into the binary.
 - **No storage.** Data lives in memory for the life of the process. Nothing is written to disk unless you ask for an `export`.
+- **In the live demo, files stay in the browser.** The Rust engine is compiled to a WebAssembly module with no imports: it can't open a connection, and the page sends nothing anywhere. Files are read in the tab and forgotten when you close or reload it.
 - **The UI treats all file content as untrusted** (text-only DOM writes, a strict Content-Security-Policy).
 
 Claim numbers and payer claim numbers do appear in the evidence tables, since that's what your team needs to act.
@@ -146,7 +183,7 @@ Claim numbers and payer claim numbers do appear in the evidence tables, since th
 - **Drift detail**: the full explanation above, with *Acknowledge* (remembered in your browser), *Copy brief* for an email or ticket, and *CSV* of affected claims.
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
 - **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, and adjustment reasons then and now.
-- **Data & method**: drag-and-drop ingest, the files loaded and the method in plain language.
+- **Data & method**: drop files or a whole folder, download the CSV template with its column guide, the files loaded with any reading notes, and the method in plain language.
 
 Dark and light themes that follow your system (press `t` to switch), a command palette (`⌘K` / `Ctrl K`, or `/`), `j` / `k` to move through alerts, keyboard-navigable charts, and layouts from phone to ultrawide. It respects reduced motion, high-contrast mode and printing.
 
@@ -156,12 +193,16 @@ Dark and light themes that follow your system (press `t` to switch), a command p
 payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835]
 payer-drift scan    [--data PATH ...] [--demo] [--json]
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
-payer-drift demo    [--out demo-835]          # write the synthetic practice as .835 files
+payer-drift demo    [--out demo-835] [--csv]  # write the synthetic practice as .835 files, or one CSV
+payer-drift convert --data PATH [--out remittance-lines.csv]  # 835s to the CSV template
+payer-drift template [--out payer-drift-template.csv]         # the blank template with example rows
 ```
+
+`--data` takes files or folders, 835s and CSVs alike, and can be repeated.
 
 Without `--data`, commands use the synthetic demo practice.
 
-The server also exposes `GET /api/report` (the full report as JSON), `POST /api/ingest?name=FILE` (raw 835 body) and `GET /healthz`.
+The server also exposes `GET /api/report` (the full report as JSON), `POST /api/ingest?name=FILE` (raw 835 or CSV body) and `GET /healthz`.
 
 ## Project layout
 
@@ -169,6 +210,8 @@ The server also exposes `GET /api/report` (the full report as JSON), `POST /api/
 src/
   x12.rs      X12 tokenizer: ISA delimiter detection, segments, components
   era.rs      835 parser into remittances, claims, services and adjustments
+  csv.rs      CSV template: column guide, header aliases, parser and 835-to-CSV writer
+  ingest.rs   File discovery and format sniffing (835 or CSV)
   model.rs    Normalized dataset: interned payers and codes, one row per service line
   stats.rs    Change-point math: Bernoulli and Gaussian splits, segmentation, p-values
   detect.rs   Drift detection, episodes, rollup, sizing, explanations
@@ -177,9 +220,12 @@ src/
   synth.rs    Deterministic generator for the fictional demo practice
   server.rs   Axum server with embedded assets
   main.rs     CLI
+wasm/         The engine as a WebAssembly module for the browser (no JS glue, C ABI)
 ui/           Dashboard: vanilla JS and CSS, no build step, embedded at compile time
 tests/        End-to-end detection tests against the planted changes
-examples/     One sample 835 from the demo practice
+examples/     The CSV template and one sample 835 from the demo practice
+scripts/      Static site build and a Node smoke test for the WebAssembly engine
+docs/         The live demo (index.html and engine.wasm) and screenshots
 ```
 
 ## Development
@@ -189,14 +235,20 @@ cargo test
 ```
 
 ```bash
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 
-**Live demo on GitHub Pages:** `docs/index.html` is a static export of the demo. Turn on Pages for the `docs/` folder in the repository settings to publish it.
+**Live demo on GitHub Pages:** `docs/` holds a static export of the demo plus `engine.wasm`, the browser engine. Rebuild both with:
+
+```bash
+./scripts/build-site.sh
+```
+
+It needs the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and Node for the smoke test. To publish, turn on Pages for the `docs/` folder of `main` in the repository settings.
 
 ## Demo data
 

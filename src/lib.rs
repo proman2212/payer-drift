@@ -3,11 +3,13 @@
 
 pub mod assets;
 pub mod codes;
+pub mod csv;
 pub mod detect;
 pub mod era;
 pub mod ingest;
 pub mod model;
 pub mod report;
+#[cfg(feature = "cli")]
 pub mod server;
 pub mod stats;
 pub mod synth;

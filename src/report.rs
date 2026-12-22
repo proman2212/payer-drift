@@ -53,6 +53,8 @@ pub struct Kpis {
     pub denial_rate: f64,
     pub denial_rate_recent: f64,
     pub weekly_denial_rate: Vec<f64>,
+    /// Whether there is any history before the recent window to compare with.
+    pub baseline: bool,
 }
 
 #[derive(Serialize)]
@@ -101,6 +103,8 @@ pub struct WeekPoint {
 pub struct PayerProfile {
     pub id: String,
     pub name: String,
+    /// Too little history to have learned a normal yet.
+    pub learning: bool,
     pub lines: usize,
     pub claims: usize,
     pub billed: f64,
@@ -185,12 +189,18 @@ fn cadence(dates: &[NaiveDate]) -> (String, Vec<String>) {
     (label, names)
 }
 
+/// Build the report, stamped with the local time.
+#[cfg(feature = "cli")]
 pub fn build(ds: &Dataset, cfg: &Config) -> Report {
+    build_at(ds, cfg, chrono::Local::now().fixed_offset())
+}
+
+/// Build the report as of `now`. The browser engine passes its own clock,
+/// since WebAssembly has none.
+pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedOffset>) -> Report {
     let drifts = detect::detect(ds, cfg);
     let range = ds.date_range();
-    let last = range
-        .map(|r| r.1)
-        .unwrap_or_else(|| chrono::Local::now().date_naive());
+    let last = range.map(|r| r.1).unwrap_or_else(|| now.date_naive());
     let recent_start = last - Duration::days(RECENT_DAYS);
     let total_paid: f64 = ds.lines.iter().map(|l| l.paid).sum();
 
@@ -278,6 +288,7 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
                 "NON" => "No payment".to_string(),
                 "FWT" => "Wire".to_string(),
                 "BOP" => "Financial institution option".to_string(),
+                "VCC" => "Virtual card".to_string(),
                 other => other.to_string(),
             })
             .unwrap_or_default();
@@ -432,7 +443,11 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
         let improving = mine
             .iter()
             .any(|d| d.status == "active" && d.direction == "better");
+        let first_seen = meta.remit_dates.iter().min().copied();
+        let learning =
+            mine.is_empty() && (first_seen.is_none_or(|f| f >= recent_start) || lines.len() < 40);
         let state = match stability {
+            _ if learning => "Learning",
             90..=100 if recovered => "Recovered",
             90..=100 if improving => "Improving",
             90..=100 => "Stable",
@@ -444,6 +459,7 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
         payers.push(PayerProfile {
             id: meta.key.clone(),
             name: meta.name.clone(),
+            learning,
             lines: lines.len(),
             claims: claims.len(),
             billed,
@@ -500,6 +516,7 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
         denial_rate: rate(&|l| l.remit < recent_start),
         denial_rate_recent: rate(&|l| l.remit >= recent_start),
         weekly_denial_rate,
+        baseline: ds.lines.iter().any(|l| l.remit < recent_start),
     };
 
     let mut files: Vec<FileRow> = ds
@@ -526,9 +543,7 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
         meta: Meta {
             product: "Payer Drift",
             version: env!("CARGO_PKG_VERSION"),
-            generated_at: chrono::Local::now()
-                .format("%Y-%m-%dT%H:%M:%S%:z")
-                .to_string(),
+            generated_at: now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
             source: ds.source.clone(),
             synthetic: ds.synthetic,
             files: ds.files.len(),

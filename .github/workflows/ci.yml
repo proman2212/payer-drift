@@ -22,7 +22,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --lib --no-default-features -- -D warnings
       - run: cargo test --release
 
   build:
@@ -39,3 +40,25 @@ jobs:
       - run: cargo build --release
       - name: Smoke test
         run: cargo run --release -- scan --demo
+
+  web:
+    name: browser engine (WebAssembly)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --release
+      - run: cargo build --profile wasm --target wasm32-unknown-unknown -p payer-drift-wasm
+      - name: Engine reads the template and an 835
+        run: node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm examples/template.csv examples/meridian-2026-03-10.835
+      - name: Engine finds the demo's six changes in a CSV
+        run: |
+          ./target/release/payer-drift demo --csv --out demo-practice.csv
+          node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv --expect-drifts 6

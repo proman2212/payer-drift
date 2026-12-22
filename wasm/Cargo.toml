@@ -1,0 +1,15 @@
+[package]
+name = "payer-drift-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Payer Drift's detection engine for the browser, as WebAssembly."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+payer-drift = { path = "..", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = "1"

@@ -51,6 +51,24 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The page shell, with the CSV template and its column guide inlined so
+/// the dashboard can offer both without another request.
+pub fn shell() -> &'static str {
+    static SHELL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let columns = serde_json::to_string(crate::csv::COLUMNS)
+            .unwrap_or_else(|_| "[]".into())
+            .replace("</", "<\\/");
+        let template = crate::csv::TEMPLATE.replace("</", "");
+        INDEX_HTML.replace(
+            "<!--pd:template-->",
+            &format!(
+                "<script type=\"text/csv\" id=\"pd-template\">\n{template}</script>\n<script type=\"application/json\" id=\"pd-columns\">{columns}</script>"
+            ),
+        )
+    });
+    &SHELL
+}
+
 /// A self-contained HTML report: styles, script, fonts and data inlined.
 pub fn standalone_html(report_json: &str) -> String {
     let mut css = APP_CSS.to_string();
@@ -62,7 +80,7 @@ pub fn standalone_html(report_json: &str) -> String {
     }
     let safe_json = report_json.replace("</", "<\\/");
     let safe_js = APP_JS.replace("</script", "<\\/script");
-    INDEX_HTML
+    shell()
         .replace(
             r#"<link rel="stylesheet" href="assets/app.css">"#,
             &format!("<style>\n{css}\n</style>"),

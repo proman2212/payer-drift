@@ -87,3 +87,36 @@ fn report_serializes() {
     // Patient names in the synthetic files must never reach the report.
     assert!(!json.contains("DEMO*PATIENT") && !json.contains("PATIENT1"));
 }
+
+#[test]
+fn csv_template_finds_the_same_changes_as_835s() {
+    use payer_drift::{csv, era, ingest, model::Dataset, synth};
+    let remittances: Vec<_> = synth::generate(835)
+        .iter()
+        .flat_map(|f| {
+            era::parse_835(&f.content)
+                .expect("demo 835 parses")
+                .remittances
+        })
+        .collect();
+    let text = csv::to_csv(&remittances);
+    let mut ds = Dataset::new("csv");
+    assert_eq!(
+        ingest::add_text(&mut ds, "practice.csv", &text),
+        Some(ingest::Format::Csv)
+    );
+    assert!(
+        ds.warnings.is_empty(),
+        "{:?}",
+        &ds.warnings[..ds.warnings.len().min(5)]
+    );
+    let from_csv: Vec<String> = detect(&ds, &Config::default())
+        .into_iter()
+        .map(|d| d.headline)
+        .collect();
+    let from_835: Vec<String> = detect(&demo_dataset(835), &Config::default())
+        .into_iter()
+        .map(|d| d.headline)
+        .collect();
+    assert_eq!(from_csv, from_835);
+}

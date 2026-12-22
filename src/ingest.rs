@@ -1,11 +1,11 @@
-//! Loading 835 files from disk.
+//! Loading 835 files and template CSVs.
 
 use crate::era::parse_835;
 use crate::model::Dataset;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-const EXTENSIONS: &[&str] = &["835", "edi", "era", "txt", "x12", "dat"];
+const EXTENSIONS: &[&str] = &["835", "edi", "era", "txt", "x12", "dat", "csv", "tsv"];
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if path.is_file() {
@@ -28,7 +28,17 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Parse every 835 under the given files or directories.
+/// Every readable file under the given files or directories, sorted.
+pub fn list_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for p in paths {
+        collect(p, &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Parse every 835 and template CSV under the given files or directories.
 pub fn load_paths(paths: &[PathBuf]) -> Result<Dataset> {
     let label = paths
         .iter()
@@ -36,12 +46,7 @@ pub fn load_paths(paths: &[PathBuf]) -> Result<Dataset> {
         .collect::<Vec<_>>()
         .join(", ");
     let mut ds = Dataset::new(label);
-    let mut files = Vec::new();
-    for p in paths {
-        collect(p, &mut files)?;
-    }
-    files.sort();
-    for f in files {
+    for f in list_files(paths)? {
         let bytes = std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
         let text = String::from_utf8_lossy(&bytes);
         let name = f
@@ -54,17 +59,51 @@ pub fn load_paths(paths: &[PathBuf]) -> Result<Dataset> {
     Ok(ds)
 }
 
-/// Parse one file's text into the dataset, recording failures as warnings.
-pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> bool {
+/// What a file turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    X12,
+    Csv,
+}
+
+impl Format {
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::X12 => "835",
+            Format::Csv => "csv",
+        }
+    }
+}
+
+/// Parse one file's text (an 835 or a template CSV) into the dataset,
+/// recording failures as warnings. Returns the format when anything was read.
+pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
+    if crate::csv::is_template(text) {
+        return match crate::csv::parse(text) {
+            Ok(parsed) => {
+                let payers: std::collections::HashSet<String> =
+                    parsed.remittances.iter().map(|r| r.payer_key()).collect();
+                ds.add_file(name, text.len(), parsed);
+                if let Some(f) = ds.files.last_mut().filter(|_| payers.len() > 1) {
+                    f.payer = format!("{} payers", payers.len());
+                }
+                Some(Format::Csv)
+            }
+            Err(e) => {
+                ds.warnings.push(format!("{name}: {e}"));
+                None
+            }
+        };
+    }
     match parse_835(text) {
         Ok(parsed) => {
             let ok = !parsed.remittances.is_empty();
             ds.add_file(name, text.len(), parsed);
-            ok
+            ok.then_some(Format::X12)
         }
         Err(e) => {
             ds.warnings.push(format!("{name}: {e}"));
-            false
+            None
         }
     }
 }

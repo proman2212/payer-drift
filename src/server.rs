@@ -45,7 +45,7 @@ fn with_headers(body: impl IntoResponse, ctype: &'static str, cache: &'static st
 }
 
 async fn index() -> Response {
-    let mut res = with_headers(assets::INDEX_HTML, "text/html; charset=utf-8", "no-cache");
+    let mut res = with_headers(assets::shell(), "text/html; charset=utf-8", "no-cache");
     res.headers_mut().insert(
         "content-security-policy",
         HeaderValue::from_static(
@@ -94,9 +94,10 @@ async fn ingest_file(
     };
     if g.ds.synthetic {
         // First real file replaces the synthetic practice.
-        g.ds = Dataset::new("Uploaded 835 files");
+        g.ds = Dataset::new("Uploaded files");
     }
-    let ok = ingest::add_text(&mut g.ds, &name, &text);
+    let format = ingest::add_text(&mut g.ds, &name, &text);
+    let ok = format.is_some();
     let warnings =
         g.ds.files
             .last()
@@ -112,7 +113,12 @@ async fn ingest_file(
     };
     (
         status,
-        Json(serde_json::json!({ "ok": ok, "name": name, "warnings": warnings })),
+        Json(serde_json::json!({
+            "ok": ok,
+            "name": name,
+            "format": format.map(|f| f.label()),
+            "warnings": warnings,
+        })),
     )
         .into_response()
 }

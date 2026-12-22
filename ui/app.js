@@ -57,6 +57,9 @@ const ICONS = {
   download: [["path", { d: "M12 3.5v11.5" }], ["polyline", { points: "7,10.5 12,15.5 17,10.5" }], ["path", { d: "M4.5 20.5h15" }]],
   upload: [["path", { d: "M12 15.5V4" }], ["polyline", { points: "7,9 12,4 17,9" }], ["path", { d: "M4.5 20.5h15" }]],
   file: [["path", { d: "M14 2.6H6.6a2 2 0 0 0-2 2v14.8a2 2 0 0 0 2 2h10.8a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14,2.6 14,8 19.4,8" }]],
+  folder: [["path", { d: "M3.5 7.2a2 2 0 0 1 2-2h4.1l2 2.3h6.9a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" }]],
+  table: [["rect", { x: 3.5, y: 4.5, width: 17, height: 15, rx: 2.2 }], ["path", { d: "M3.5 9.5h17M3.5 14.5h17M9.5 9.5v10" }]],
+  lock: [["rect", { x: 5, y: 10.5, width: 14, height: 10, rx: 2.2 }], ["path", { d: "M8.2 10.5V7.8a3.8 3.8 0 0 1 7.6 0v2.7" }]],
   x: [["path", { d: "M6 6l12 12M18 6 6 18" }]],
   left: [["polyline", { points: "15,5 8,12 15,19" }]],
   right: [["polyline", { points: "9,5 16,12 9,19" }]],
@@ -196,8 +199,12 @@ const state = {
   selected: null,
   ack: store.get("pd.ack", {}),
   chartMode: "chart",
-  filesShown: 60,
+  filesShown: 15,
   animated: false,
+  // static mode only: "unknown" until probed, then "ready" or "missing"
+  engine: "unknown",
+  // static mode: the viewer's own files are loaded in the browser engine
+  local: false,
 };
 
 const app = document.getElementById("app");
@@ -308,10 +315,10 @@ function topbar(route) {
         "div",
         { class: "top-actions" },
         el(
-          "span",
-          { class: "chip-data", title: r.meta.source },
+          "a",
+          { class: "chip-data", href: "#/data", title: `${r.meta.source}. Use your own data` },
           el("span", { class: `dot${r.meta.synthetic ? "" : " live"}` }),
-          r.meta.synthetic ? "Synthetic demo" : `${fmtInt(r.meta.files)} ERAs`,
+          r.meta.synthetic ? "Synthetic demo" : "Your data",
           el("span", { class: "faint" }, "·"),
           range,
         ),
@@ -580,9 +587,14 @@ function ring(value, color, size = 52) {
   return el("div", { class: "ring" }, svg, el("span", { class: "ring-val" }, String(value)));
 }
 
-const stabilityColor = (s) => (s >= 90 ? "var(--good)" : s >= 70 ? "var(--warning)" : "var(--critical)");
+const stabilityColor = (s, p) => (p?.learning ? "var(--ink-3)" : s >= 90 ? "var(--good)" : s >= 70 ? "var(--warning)" : "var(--critical)");
 const stabilityBadge = (p, text) =>
-  el("span", { class: `badge ${p.stability >= 90 ? "positive" : p.stability >= 70 ? "medium" : "critical"}` }, icon(p.stability >= 90 ? "checkCircle" : p.stability >= 70 ? "alert" : "octagon"), text || p.state);
+  p.learning
+    ? el("span", { class: "badge low", title: "Not enough history yet to learn this payer’s normal" }, icon("clock"), "Learning")
+    : el("span", { class: `badge ${p.stability >= 90 ? "positive" : p.stability >= 70 ? "medium" : "critical"}` }, icon(p.stability >= 90 ? "checkCircle" : p.stability >= 70 ? "alert" : "octagon"), text || p.state);
+// "normal 4.2%", or a note while there is no history to learn from.
+const normalText = (p, text) => (p.learning ? "learning its normal" : text);
+const trendIf = (p, ...args) => (p.learning ? null : trendNode(...args));
 const rolling = (xs, w = 4) => xs.map((_, i) => { const a = xs.slice(Math.max(0, i - w + 1), i + 1); return a.reduce((s, v) => s + v, 0) / a.length; });
 
 /* ============================================================= timeline */
@@ -720,17 +732,19 @@ function overview(route) {
 
   // hero
   const h1 = el("h1", {});
-  if (payersHit === 0) h1.append("Every payer is behaving ", el("em", {}, "normally"), ".");
+  if (!k.baseline && !drifts().length) h1.append("Learning how ", el("em", {}, "your payers pay"), ".");
+  else if (payersHit === 0) h1.append("Every payer is behaving ", el("em", {}, "normally"), ".");
   else if (payersHit === 1) h1.append("One payer changed ", el("em", {}, "how it pays you"), ".");
   else h1.append(`${NUMBER_WORDS[payersHit] || payersHit} payers changed `, el("em", {}, "how they pay you"), ".");
   const lede = el(
     "p",
     { class: "lede" },
-    "Payer Drift learned each payer’s normal from ",
-    el("strong", {}, `${fmtInt(r.meta.remittances)} remittances`),
+    k.baseline ? "Payer Drift learned each payer’s normal from " : "Payer Drift has read ",
+    el("strong", {}, `${fmtInt(r.meta.remittances)} remittance${r.meta.remittances === 1 ? "" : "s"}`),
     " and ",
-    el("strong", {}, `${fmtInt(r.meta.lines)} service lines`),
-    ` (${fmtDate(r.meta.first_date, "my")} to ${fmtDate(r.meta.last_date, "my")}), then flagged the moment that behavior broke.`,
+    el("strong", {}, `${fmtInt(r.meta.lines)} service line${r.meta.lines === 1 ? "" : "s"}`),
+    ` (${fmtDate(r.meta.first_date, "my")} to ${fmtDate(r.meta.last_date, "my")})`,
+    k.baseline ? ", then flagged the moment that behavior broke." : ". Add earlier months so it can learn what normal looks like.",
     k.critical ? ` ${NUMBER_WORDS[k.critical] || k.critical} ${k.critical === 1 ? "change is" : "changes are"} critical.` : "",
   );
   const heroValue = el("span", {});
@@ -765,9 +779,12 @@ function overview(route) {
     el(
       "div",
       {},
-      el("span", { class: "eyebrow" }, el("span", { class: "pulse" }), `Data through ${fmtDate(r.meta.last_date, "long")}`, el("span", { class: "faint" }, "·"), `${r.meta.payers} payers learned`),
+      el("span", { class: "eyebrow" }, el("span", { class: "pulse" }), `Data through ${fmtDate(r.meta.last_date, "long")}`, el("span", { class: "faint" }, "·"), `${r.meta.payers} payer${r.meta.payers === 1 ? "" : "s"} learned`),
       h1,
       lede,
+      r.meta.synthetic && (state.mode === "server" || state.engine !== "missing")
+        ? el("div", { class: "hero-cta" }, el("a", { class: "btn primary", href: "#/data" }, icon("upload", "i sm"), "Try it with your own data"), el("span", { class: "muted" }, `835s or a CSV · ${state.mode === "server" ? "stays on this computer" : "stays in your browser"}`))
+        : null,
     ),
     el(
       "div",
@@ -784,6 +801,17 @@ function overview(route) {
   );
   countUp(heroValue, k.monthly_at_risk, (v) => fmtMoney(v, { compact: false }));
   page.appendChild(hero);
+  const spanDays = r.meta.first_date && r.meta.last_date ? Math.round((toMs(r.meta.last_date) - toMs(r.meta.first_date)) / 86400000) + 1 : 0;
+  if (!r.meta.synthetic && spanDays < 150 && drifts().length) {
+    page.appendChild(
+      el(
+        "div",
+        { class: "notice", role: "note" },
+        icon("info", "i sm"),
+        el("span", {}, el("strong", {}, `Your files cover ${fmtInt(spanDays)} day${spanDays === 1 ? "" : "s"}. `), "Payer Drift learns each payer’s normal from history, so reliable alerts need about 6 months of remittances. ", el("a", { href: "#/data" }, "Add more files"), "."),
+      ),
+    );
+  }
 
   // KPIs
   const kv = (target, fmt) => { const s = el("span", {}); countUp(s, target, fmt); return s; };
@@ -804,7 +832,9 @@ function overview(route) {
         { class: "card kpi" },
         el("div", { class: "k-label" }, `Denial rate, last ${r.meta.recent_window_days} days`, icon("ban", "i sm")),
         el("div", { class: "k-row" }, el("div", { class: "k-value" }, kv(k.denial_rate_recent * 100, (v) => `${v.toFixed(1)}%`)), sparkline(k.weekly_denial_rate, { w: 110, h: 34 })),
-        el("div", { class: `k-delta${denialDelta > 0 ? " bad" : ""}` }, icon(denialDelta > 0 ? "arrowUp" : "arrowDown", "i xs"), el("b", {}, `${denialDelta > 0 ? "+" : ""}${denialDelta.toFixed(1)} pts`), " vs. learned normal"),
+        k.baseline
+          ? el("div", { class: `k-delta${denialDelta > 0 ? " bad" : ""}` }, icon(denialDelta > 0 ? "arrowUp" : "arrowDown", "i xs"), el("b", {}, `${denialDelta > 0 ? "+" : ""}${denialDelta.toFixed(1)} pts`), " vs. learned normal")
+          : el("div", { class: "k-delta" }, "No earlier history to compare with yet"),
       ),
       el(
         "div",
@@ -846,6 +876,10 @@ function overview(route) {
     value: state.q,
     oninput: (e) => { state.q = e.target.value; refreshOverview(); },
   });
+  if (!drifts().length) {
+    page.appendChild(noDrifts(spanDays));
+    return page;
+  }
   page.appendChild(
     el(
       "div",
@@ -1175,6 +1209,24 @@ function exportCsv(d) {
   toast("CSV of affected claims downloaded");
 }
 
+function noDrifts(spanDays) {
+  const short = spanDays < 150;
+  return el(
+    "section",
+    { class: "card no-drifts" },
+    el("div", { class: "nd-icon" }, icon(short ? "clock" : "checkCircle")),
+    el("h2", {}, short ? "Still learning what’s normal" : "No changes found"),
+    el(
+      "p",
+      {},
+      short
+        ? `These files cover ${fmtInt(spanDays)} day${spanDays === 1 ? "" : "s"}. Payer Drift compares each payer with its own history, so it needs a few months of remittances before it can say what changed. Add earlier files and it will learn from all of them together.`
+        : "Every payer is adjudicating, pricing and paying the way it has all along. Payer Drift will name the payer, code and date as soon as that changes.",
+    ),
+    el("div", { class: "btn-row" }, el("a", { class: "btn primary", href: "#/data" }, icon("upload", "i sm"), short ? "Add more files" : "Add newer files"), el("a", { class: "btn", href: "#/payers" }, icon("grid", "i sm"), "See what was learned")),
+  );
+}
+
 function emptyState() {
   return el(
     "div",
@@ -1217,13 +1269,13 @@ function payersPage() {
         "div",
         { class: "pc-top" },
         el("div", {}, el("h3", {}, p.name), el("div", { class: "pid" }, el("span", { class: "mono" }, p.id), el("span", {}, `${fmtInt(p.claims)} claims`), el("span", {}, `${fmtPct(p.share_of_paid, 0)} of paid`))),
-        el("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, stabilityBadge(p), ring(p.stability, stabilityColor(p.stability))),
+        el("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, stabilityBadge(p), ring(p.stability, stabilityColor(p.stability, p))),
       ),
       el(
         "div",
         { class: "norms" },
-        el("div", { class: "norm" }, el("div", { class: "n-label" }, "Denial rate"), el("div", { class: "n-value" }, fmtPct(p.denial_recent), trendNode(p.denial_normal, p.denial_recent, { fmt: (v) => `${(v * 100).toFixed(1)} pts`, threshold: 0.005 })), el("div", { class: "n-value" }, el("span", { class: "was" }, `normal ${fmtPct(p.denial_normal)}`))),
-        el("div", { class: "norm" }, el("div", { class: "n-label" }, "Days to pay (median)"), el("div", { class: "n-value" }, `${Math.round(p.days_recent)}d`, trendNode(p.days_normal, p.days_recent, { fmt: (v) => `${Math.round(v)}d`, threshold: 2 })), el("div", { class: "n-value" }, el("span", { class: "was" }, `normal ${Math.round(p.days_normal)} days`))),
+        el("div", { class: "norm" }, el("div", { class: "n-label" }, "Denial rate"), el("div", { class: "n-value" }, fmtPct(p.denial_recent), trendIf(p, p.denial_normal, p.denial_recent, { fmt: (v) => `${(v * 100).toFixed(1)} pts`, threshold: 0.005 })), el("div", { class: "n-value" }, el("span", { class: "was" }, normalText(p, `normal ${fmtPct(p.denial_normal)}`)))),
+        el("div", { class: "norm" }, el("div", { class: "n-label" }, "Days to pay (median)"), el("div", { class: "n-value" }, `${Math.round(p.days_recent)}d`, trendIf(p, p.days_normal, p.days_recent, { fmt: (v) => `${Math.round(v)}d`, threshold: 2 })), el("div", { class: "n-value" }, el("span", { class: "was" }, normalText(p, `normal ${Math.round(p.days_normal)} days`)))),
         el("div", { class: "norm" }, el("div", { class: "n-label" }, "Paid to billed"), el("div", { class: "n-value" }, fmtPct(p.paid_to_billed))),
         el("div", { class: "norm" }, el("div", { class: "n-label" }, "Payment rhythm"), el("div", { class: "n-value", style: { fontSize: "15px" } }, p.cadence), el("div", { class: "n-value" }, el("span", { class: "was" }, p.method))),
       ),
@@ -1254,7 +1306,7 @@ function payerPage(id) {
       "div",
       { class: "profile-head" },
       el("div", {}, el("span", { class: "eyebrow" }, el("span", { class: "mono" }, p.id), el("span", { class: "faint" }, "·"), `${fmtInt(p.remits)} remittances · ${fmtDate(p.first_seen, "my")} → ${fmtDate(p.last_seen, "my")}`), el("h1", { class: "section-title", style: { fontSize: "clamp(40px, 4.6vw, 60px)", margin: "14px 0 0" } }, p.name)),
-      el("div", { class: "profile-score" }, stabilityBadge(p, `${p.state} · stability ${p.stability}`), ring(p.stability, stabilityColor(p.stability), 60)),
+      el("div", { class: "profile-score" }, stabilityBadge(p, `${p.state} · stability ${p.stability}`), ring(p.stability, stabilityColor(p.stability, p), 60)),
     ),
   );
   const tile = (label, value, sub, ic) => el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value", style: { fontSize: "28px" } }, value)), el("div", { class: "k-delta" }, sub));
@@ -1262,10 +1314,10 @@ function payerPage(id) {
     el(
       "section",
       { class: "profile-norms" },
-      tile("Denial rate, recent", fmtPct(p.denial_recent), el("span", {}, `normal ${fmtPct(p.denial_normal)} `, trendNode(p.denial_normal, p.denial_recent, { fmt: (v) => `${(v * 100).toFixed(1)} pts`, threshold: 0.005 })), "ban"),
-      tile("Days to pay, recent", `${Math.round(p.days_recent)} days`, el("span", {}, `normal ${Math.round(p.days_normal)} days `, trendNode(p.days_normal, p.days_recent, { fmt: (v) => `${Math.round(v)}d`, threshold: 2 })), "clock"),
+      tile("Denial rate, recent", fmtPct(p.denial_recent), el("span", {}, normalText(p, `normal ${fmtPct(p.denial_normal)} `), trendIf(p, p.denial_normal, p.denial_recent, { fmt: (v) => `${(v * 100).toFixed(1)} pts`, threshold: 0.005 })), "ban"),
+      tile("Days to pay, recent", `${Math.round(p.days_recent)} days`, el("span", {}, normalText(p, `normal ${Math.round(p.days_normal)} days `), trendIf(p, p.days_normal, p.days_recent, { fmt: (v) => `${Math.round(v)}d`, threshold: 2 })), "clock"),
       tile("Paid to billed", fmtPct(p.paid_to_billed), `${fmtMoney(p.paid)} of ${fmtMoney(p.billed)}`, "dollar"),
-      tile("Payment rhythm", p.cadence, p.method, "activity"),
+      tile("Payment rhythm", p.cadence.length > 16 ? el("span", { style: { fontSize: "19px", lineHeight: "1.25", display: "block" } }, p.cadence) : p.cadence, p.method, "activity"),
       tile("Volume", fmtInt(p.lines), `${fmtInt(p.claims)} claims · ${fmtPct(p.share_of_paid, 0)} of paid`, "database"),
     ),
   );
@@ -1278,7 +1330,7 @@ function payerPage(id) {
       { class: c.drifting ? "is-drifting" : "" },
       el("td", {}, el("div", { class: "code-cell" }, el("span", { class: "token", style: { fontSize: "12px" } }, c.code), el("span", { class: "code-label", title: c.label }, c.label || ""))),
       el("td", { class: "num" }, fmtInt(c.lines)),
-      el("td", { class: "num muted" }, fmtPct(c.denial_normal)),
+      el("td", { class: "num muted" }, p.learning ? "—" : fmtPct(c.denial_normal)),
       el("td", { class: "num" }, el("span", { class: "num-trend" }, arrow(c.denial_normal, c.denial_recent, 0.02), fmtPct(c.denial_recent))),
       el("td", { class: "num muted" }, c.allowed_normal ? fmtMoney(c.allowed_normal, { cents: true }) : "—"),
       el("td", { class: "num" }, c.allowed_recent ? el("span", { class: "num-trend" }, arrow(c.allowed_normal || 0, c.allowed_recent, (c.allowed_normal || 0) * 0.04), fmtMoney(c.allowed_recent, { cents: true })) : "—"),
@@ -1352,113 +1404,391 @@ function payerPage(id) {
 function dataPage() {
   const r = state.report;
   const page = el("main", { class: "page" });
+  const server = state.mode === "server";
+  const canRead = server || state.engine !== "missing";
+  const own = !r.meta.synthetic;
   page.appendChild(
     el(
       "div",
       { class: "page-head" },
-      el("div", {}, el("span", { class: "eyebrow" }, icon("database", "i xs"), "Inputs and method"), el("h1", {}, "From raw 835s to a ", el("em", {}, "sentence"), "."), el("p", {}, `${fmtInt(r.meta.files)} files · ${fmtInt(r.meta.claims)} claims · ${fmtInt(r.meta.lines)} service lines. Source: ${r.meta.source}`)),
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("database", "i xs"), own ? "Your data" : "Use your own data"),
+        el("h1", {}, "Bring your own ", el("em", {}, "remittances"), "."),
+        el("p", {}, "Drop 835 files, or a CSV exported from your billing system in the template below. Payer Drift learns each payer’s normal and shows you what changed."),
+        el("p", { class: "source-line" }, own ? icon("checkCircle", "i xs") : icon("info", "i xs"), own ? `Now showing ${r.meta.source}: ${fmtInt(r.meta.lines)} service lines from ${fmtInt(r.meta.payers)} payers.` : `Now showing the synthetic demo practice (${fmtInt(r.meta.lines)} service lines, fictional payers).`),
+      ),
+      own && (server || state.local) ? el("button", { class: "btn", type: "button", onclick: restoreDemo }, icon("rotate", "i sm"), "Back to the demo") : null,
     ),
   );
-  const server = state.mode === "server";
+
+  // Intake: drop zone and the two accepted formats.
   const progress = el("i", {});
-  const status = el("p", {}, server ? "835, ERA, EDI or TXT files. Parsed on this machine; nothing is uploaded anywhere else." : "This is a static export. Run payer-drift serve --data <folder> to learn from new files.");
-  const input = el("input", { type: "file", multiple: true, accept: ".835,.edi,.era,.txt,.x12,.dat", style: { display: "none" }, onchange: (e) => ingest([...e.target.files], status, progress) });
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV · as many files as you like" : "This copy is a saved snapshot and can’t read files.");
+  const ui = { status, progress, dz: null };
+  const pick = (folder) => {
+    const input = el("input", { type: "file", multiple: true, style: { display: "none" }, onchange: (e) => { addFiles([...e.target.files], ui, folder); input.remove(); } });
+    if (folder) input.setAttribute("webkitdirectory", "");
+    else input.setAttribute("accept", ".835,.edi,.era,.txt,.x12,.dat,.csv,.tsv,text/csv,text/plain");
+    document.body.appendChild(input);
+    input.click();
+  };
   const dz = el(
     "div",
     {
-      class: `dropzone${server ? "" : " disabled"}`,
-      role: server ? "button" : null,
-      tabindex: server ? 0 : null,
-      onclick: () => server && input.click(),
-      onkeydown: (e) => { if (server && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); input.click(); } },
-      ondragover: (e) => { if (!server) return; e.preventDefault(); dz.classList.add("over"); },
+      class: `dropzone big${canRead ? "" : " disabled"}`,
+      ondragover: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.add("over"); },
       ondragleave: () => dz.classList.remove("over"),
-      ondrop: (e) => { if (!server) return; e.preventDefault(); dz.classList.remove("over"); ingest([...e.dataTransfer.files], status, progress); },
+      ondrop: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.remove("over"); dropped(e.dataTransfer).then((files) => addFiles(files, ui, false)); },
     },
     el("div", { class: "dz-icon" }, icon("upload")),
-    el("h4", {}, server ? "Drop remittance files to learn from" : "Static report"),
+    el("h4", {}, canRead ? "Drop remittance files here" : "Reading files needs the live dashboard"),
     status,
-    server ? el("div", { class: "progress" }, progress) : null,
-    input,
+    canRead
+      ? el("div", { class: "btn-row" }, el("button", { class: "btn primary", type: "button", onclick: () => pick(false) }, icon("file", "i sm"), "Choose files"), el("button", { class: "btn", type: "button", onclick: () => pick(true) }, icon("folder", "i sm"), "Choose a folder"))
+      : el("p", { class: "muted" }, "Open the live demo, or run ", el("code", {}, "payer-drift serve"), " on your computer."),
+    el("div", { class: "progress" }, progress),
   );
+  ui.dz = dz;
+  const privacy = el(
+    "div",
+    { class: "privacy-note" },
+    icon("lock", "i sm"),
+    el("span", {}, el("strong", {}, server ? "Stays on this computer. " : "Stays in your browser. "), server ? "Files go only to the payer-drift program running on this machine. Nothing is stored or sent anywhere else." : "Files are read by Payer Drift’s engine running inside this tab (Rust compiled to WebAssembly). Nothing is uploaded, stored or sent."),
+  );
+  const tile = (ic, title, body, ...extra) => el("div", { class: "format" }, el("div", { class: "format-icon" }, icon(ic)), el("div", {}, el("h4", {}, title), el("p", {}, body), ...extra));
+  const intake = el(
+    "section",
+    { class: "card intake" },
+    el("div", { class: "intake-drop" }, dz, privacy),
+    el(
+      "div",
+      { class: "formats" },
+      tile("file", "835 / ERA files", "The standard electronic remittance. Download them from your clearinghouse or payer portals. Patient names and member IDs are never read.", el("div", { class: "tags" }, ...[".835", ".edi", ".era", ".txt"].map((t) => el("span", { class: "token" }, t)))),
+      tile(
+        "table",
+        "CSV template",
+        "No 835s? Export payment detail from your billing system, one row per service line, and match these column names. Common export headers are recognized too.",
+        el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadTemplate }, icon("download", "i sm"), "Download template"), el("button", { class: "btn ghost", type: "button", onclick: copyHeader }, icon("copy", "i sm"), "Copy header row")),
+      ),
+      el("p", { class: "history-hint" }, icon("clock", "i xs"), "About 6 months of history gives a usable baseline; 12 months or more is better."),
+    ),
+  );
+  page.appendChild(intake);
+
+  // Template columns.
+  const cols = templateColumns();
+  const needLabel = { required: "Required", recommended: "Recommended", optional: "Optional" };
+  const colsCard = el(
+    "section",
+    { class: "card", id: "template-columns" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Template columns"), el("p", { class: "card-sub" }, "One row per service line. Column order doesn’t matter, and comma, semicolon or tab separated files all work. Dates can be 2026-03-10, 03/10/2026 or Excel dates."))),
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table col-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Column"), el("th", {}, "Needed"), el("th", {}, "Example"), el("th", {}, "What it’s for"))),
+        el(
+          "tbody",
+          {},
+          ...cols.map((c) =>
+            el(
+              "tr",
+              {},
+              el("td", {}, el("span", { class: "token" }, c.name)),
+              el("td", {}, el("span", { class: `need ${c.need}` }, needLabel[c.need] || c.need)),
+              el("td", { class: "mono example" }, c.example),
+              el("td", { class: "wrap help" }, c.help, c.aliases.length ? el("span", { class: "aliases" }, ` Also read from: ${c.aliases.slice(0, 4).join(", ")}${c.aliases.length > 4 ? ` and ${c.aliases.length - 4} more` : ""}.`) : null),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  page.appendChild(colsCard);
+
+  // Files learned from, and the method.
   const fileRows = r.files.slice(0, state.filesShown).map((f) =>
     el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name)), el("td", {}, f.payer || "—"), el("td", {}, fmtDate(f.payment_date)), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, fmtMoney(f.paid, { cents: true })), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK"))),
   );
   const filesCard = el(
     "section",
     { class: "card" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, own ? "Files learned from" : "Demo files"), el("p", { class: "card-sub" }, `${fmtInt(r.meta.files)} files · ${fmtInt(r.meta.claims)} claims · ${fmtInt(r.meta.lines)} service lines. Newest first.`))),
     el(
       "div",
-      { class: "card-head" },
-      el("div", {}, el("h3", { class: "card-title" }, "Remittance files"), el("p", { class: "card-sub" }, "Newest first.")),
-      server && r.meta.synthetic ? null : server ? el("button", { class: "btn", type: "button", onclick: restoreDemo }, icon("rotate", "i sm"), "Load demo data") : null,
-    ),
-    dz,
-    el(
-      "div",
-      { style: { padding: "14px 14px 6px", overflowX: "auto" } },
+      { class: "table-x", style: { padding: "6px 14px 6px" } },
       el(
         "table",
         { class: "data-table" },
-        el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", {}, "Payer"), el("th", {}, "Paid on"), el("th", { class: "num" }, "Claims"), el("th", { class: "num" }, "Lines"), el("th", { class: "num" }, "Amount"), el("th", {}, "Parse"))),
+        el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", {}, "Payer"), el("th", {}, "Paid on"), el("th", { class: "num" }, "Claims"), el("th", { class: "num" }, "Lines"), el("th", { class: "num" }, "Amount"), el("th", {}, "Read"))),
         el("tbody", {}, ...fileRows),
       ),
     ),
     r.files.length > state.filesShown ? el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { state.filesShown += 200; render({ keepScroll: true }); } }, `Show more (${fmtInt(r.files.length - state.filesShown)} remaining)`)) : null,
   );
   if (r.warnings.length) {
-    filesCard.appendChild(el("div", { style: { padding: "0 24px 22px" } }, el("h5", { class: "muted", style: { margin: "6px 0 8px", fontSize: "12px" } }, `Parser notes (${r.warnings.length})`), el("ul", { class: "muted", style: { margin: 0, paddingLeft: "18px", fontSize: "12px", lineHeight: 1.7 } }, ...r.warnings.slice(0, 12).map((w) => el("li", {}, w)))));
+    filesCard.appendChild(el("div", { style: { padding: "0 24px 22px" } }, el("h5", { class: "muted", style: { margin: "6px 0 8px", fontSize: "12px" } }, `Reading notes (${r.warnings.length})`), el("ul", { class: "muted notes" }, ...r.warnings.slice(0, 12).map((w) => el("li", {}, w)))));
   }
   const step = (n, title, body) => el("li", {}, el("span", { class: "num" }, n), el("div", {}, el("h4", {}, title), el("p", {}, body)));
   const how = el(
     "section",
     { class: "card" },
-    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "How Payer Drift learns"), el("p", { class: "card-sub" }, "Four steps, all on this machine."))),
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "How Payer Drift learns"), el("p", { class: "card-sub" }, "Four steps, the same for 835s and CSVs."))),
     el(
       "ol",
       { class: "how" },
-      step("i", "Parse every remittance", "The X12 835 parser reads delimiters from each ISA header, then walks BPR, N1*PR, CLP, SVC, CAS, DTM, AMT and LQ loops. Reversals (CLP02 = 22) are set aside."),
+      step("i", "Read every remittance", "835s are parsed loop by loop (BPR, N1*PR, CLP, SVC, CAS, DTM, AMT, LQ), with delimiters taken from each ISA header. CSV rows are grouped back into remittances and claims. Reversals are set aside."),
       step("ii", "Learn each payer’s normal", "For every payer × procedure × reason code it tracks how often lines carry that reason. It also tracks allowed amount per unit by date of service, and days from service to payment."),
       step("iii", "Find the moment it changed", "A likelihood-ratio change-point test scans every possible onset date and asks whether “normal before, different after” explains the data far better than one stable normal. Binary segmentation catches later changes, such as a fix."),
       step("iv", "Explain and size it", "Each change is filtered for effect size, rolled up when it is payer-wide, sized in dollars per month and written as a sentence, with evidence claims, remark codes and a work-queue playbook."),
     ),
-    el("div", { class: "privacy" }, icon("shield", "i sm"), el("span", {}, el("strong", {}, "Built for PHI. "), "Single local binary, no network calls, no telemetry. Patient names and member IDs (NM1*QC, NM1*IL) are never read into memory.")),
+    el("div", { class: "privacy" }, icon("shield", "i sm"), el("span", {}, el("strong", {}, "Built for PHI. "), "No accounts, no telemetry, no network calls. Patient names and member IDs (NM1*QC, NM1*IL) are never read into memory.")),
   );
   page.appendChild(el("div", { class: "data-grid" }, filesCard, how));
   return page;
 }
 
-async function ingest(files, status, progress) {
-  if (!files.length) return;
-  let ok = 0, failed = 0;
+/* ---------------------------------------------------------------- intake */
+
+const READABLE = /\.(835|edi|era|txt|x12|dat|csv|tsv)$/i;
+
+// Files from a drop, including the contents of dropped folders.
+async function dropped(dt) {
+  const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length || entries.every((e) => e.isFile)) return [...dt.files];
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) out.push(await new Promise((res, rej) => entry.file(res, rej)));
+    else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e);
+      }
+    }
+  };
+  for (const e of entries) await walk(e);
+  return out.filter((f) => READABLE.test(f.name) || !f.name.includes("."));
+}
+
+async function addFiles(files, ui, fromFolder) {
+  files = files.filter((f) => !f.name.startsWith("."));
+  if (fromFolder) files = files.filter((f) => READABLE.test(f.name) || !f.name.includes("."));
+  if (!files.length) {
+    ui.status.textContent = fromFolder ? "No 835 or CSV files in that folder." : "No files to read.";
+    return;
+  }
+  ui.dz.classList.add("busy");
+  ui.progress.style.width = "2%";
+  try {
+    if (state.mode === "server") await ingestServer(files, ui);
+    else await ingestLocal(files, ui);
+  } finally {
+    ui.dz.classList.remove("busy");
+  }
+}
+
+const nextFrame = () => new Promise((res) => requestAnimationFrame(() => setTimeout(res, 0)));
+
+function showLearned(report, read, failed) {
+  state.report = report;
+  state.view = "attention";
+  state.payer = "all";
+  state.q = "";
+  state.selected = null;
+  state.filesShown = 15;
+  state.animated = false;
+  toast(`Learned from ${fmtInt(report.meta.lines)} service lines in ${fmtInt(read)} file${read === 1 ? "" : "s"}${failed ? ` · ${failed} not readable` : ""}`);
+  go("#/");
+}
+
+async function ingestServer(files, ui) {
+  let ok = 0, failed = 0, lastWarning = "";
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
+    ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
     try {
-      const text = await f.text();
-      const res = await fetch(`api/ingest?name=${encodeURIComponent(f.name)}&rebuild=${i === files.length - 1 ? 1 : 0}`, { method: "POST", headers: { "content-type": "text/plain" }, body: text });
+      const res = await fetch(`api/ingest?name=${encodeURIComponent(f.name)}&rebuild=${i === files.length - 1 ? 1 : 0}`, { method: "POST", headers: { "content-type": "text/plain" }, body: await f.text() });
       const body = await res.json();
       if (res.ok && body.ok) ok++;
-      else failed++;
+      else { failed++; lastWarning = body.warnings?.[0] || ""; }
     } catch {
       failed++;
     }
-    progress.style.width = `${((i + 1) / files.length) * 100}%`;
+    ui.progress.style.width = `${((i + 1) / files.length) * 100}%`;
   }
-  status.textContent = `Learned from ${ok} file${ok === 1 ? "" : "s"}${failed ? `; ${failed} could not be parsed` : ""}.`;
-  state.report = await loadReport();
-  state.animated = false;
-  toast(`Re-learned payer behavior from ${fmtInt(state.report.meta.files)} files`);
-  render({ keepScroll: true });
+  const report = await loadReport();
+  if (!ok) {
+    const w = report.warnings[report.warnings.length - 1] || lastWarning;
+    ui.status.textContent = `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s or a template CSV${w ? `: ${w}` : "."}`;
+    return;
+  }
+  showLearned(report, ok, failed);
+}
+
+const ENGINE_URL = "engine.wasm";
+let enginePromise = null;
+
+// The detection engine, compiled from the same Rust code as the server.
+function loadEngine() {
+  enginePromise ??= (async () => {
+    const res = await fetch(ENGINE_URL);
+    if (!res.ok) throw new Error(`engine not found (${res.status})`);
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    const x = instance.exports;
+    const enc = new TextEncoder();
+    const put = (bytes) => {
+      const p = x.pd_alloc(bytes.length);
+      new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
+      return p;
+    };
+    return {
+      reset: () => x.pd_reset(),
+      add(name, bytes) {
+        const n = enc.encode(name);
+        const np = put(n);
+        const dp = put(bytes);
+        try {
+          return x.pd_add(np, n.length, dp, bytes.length);
+        } finally {
+          x.pd_free(np, n.length);
+          x.pd_free(dp, bytes.length);
+        }
+      },
+      build() {
+        const now = new Date();
+        const len = x.pd_build(now.getTime() / 1000, -now.getTimezoneOffset());
+        return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+      },
+    };
+  })();
+  enginePromise.catch(() => { enginePromise = null; });
+  return enginePromise;
+}
+
+async function probeEngine() {
+  if (state.mode !== "static") return;
+  let found = false;
+  if (location.protocol !== "file:") {
+    try {
+      found = (await fetch(ENGINE_URL, { method: "HEAD", cache: "no-store" })).ok;
+    } catch {
+      found = false;
+    }
+  }
+  state.engine = found ? "ready" : "missing";
+  if (!found && document.getElementById("app").children.length) render({ keepScroll: true });
+}
+
+async function ingestLocal(files, ui) {
+  let eng;
+  try {
+    ui.status.textContent = "Starting the engine…";
+    eng = await loadEngine();
+  } catch {
+    state.engine = "missing";
+    ui.status.textContent = "This copy can’t read files. Open the live demo, or run payer-drift on your computer.";
+    return;
+  }
+  if (!state.local) eng.reset();
+  const total = files.reduce((a, f) => a + f.size, 0) || 1;
+  let ok = 0, failed = 0, done = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
+    try {
+      if (eng.add(f.name, new Uint8Array(await f.arrayBuffer()))) ok++;
+      else failed++;
+    } catch (err) {
+      // A trap leaves the module unusable: start fresh next time.
+      enginePromise = null;
+      state.local = false;
+      ui.status.textContent = `Stopped at ${f.name}: ${err.message || err}`;
+      return;
+    }
+    done += f.size;
+    ui.progress.style.width = `${Math.max(2, (done / total) * 90)}%`;
+    if (i % 25 === 24) await nextFrame();
+  }
+  ui.status.textContent = "Learning each payer’s normal…";
+  await nextFrame();
+  let report;
+  try {
+    report = eng.build();
+  } catch (err) {
+    enginePromise = null;
+    state.local = false;
+    ui.status.textContent = `Couldn’t finish: ${err.message || err}`;
+    return;
+  }
+  ui.progress.style.width = "100%";
+  if (!ok) {
+    const w = report.warnings[report.warnings.length - 1];
+    ui.status.textContent = `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s or a template CSV${w ? `: ${w.replace(/^[^:]+:\s*/, "")}` : "."}`;
+    if (!state.local) eng.reset();
+    return;
+  }
+  state.local = true;
+  showLearned(report, ok, failed);
 }
 
 async function restoreDemo() {
-  const res = await fetch("api/demo", { method: "POST" });
-  if (res.ok) {
+  if (state.mode === "server") {
+    const res = await fetch("api/demo", { method: "POST" });
+    if (!res.ok) return;
     state.report = await loadReport();
-    state.animated = false;
-    toast("Demo data loaded");
-    go("#/");
+  } else {
+    state.report = JSON.parse(document.getElementById("pd-data").textContent);
+    state.local = false;
+    enginePromise?.then((e) => e.reset()).catch(() => {});
+  }
+  state.view = "attention";
+  state.payer = "all";
+  state.selected = null;
+  state.animated = false;
+  toast("Back to the demo practice");
+  go("#/");
+}
+
+/* -------------------------------------------------------------- template */
+
+const FALLBACK_HEADER = "payer_name,payer_id,paid_date,payment_method,claim_id,payer_claim_id,claim_status,date_of_service,procedure_code,modifiers,units,billed,allowed,paid,adjustments,remarks";
+
+function templateText() {
+  const t = document.getElementById("pd-template")?.textContent.trim();
+  return `${t || FALLBACK_HEADER}\n`;
+}
+
+function templateColumns() {
+  try {
+    return JSON.parse(document.getElementById("pd-columns")?.textContent || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function downloadTemplate() {
+  // The byte-order mark makes Excel open the file as UTF-8.
+  const blob = new Blob(["\ufeff", templateText()], { type: "text/csv;charset=utf-8" });
+  const a = el("a", { href: URL.createObjectURL(blob), download: "payer-drift-template.csv" });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast("Template downloaded: payer-drift-template.csv");
+}
+
+async function copyHeader() {
+  try {
+    await navigator.clipboard.writeText(templateText().split("\n")[0]);
+    toast("Header row copied");
+  } catch {
+    toast("Copy isn’t available here");
   }
 }
 
@@ -1582,6 +1912,7 @@ state.reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").match
   try {
     state.report = await loadReport();
     render();
+    probeEngine();
   } catch (err) {
     app.textContent = "";
     app.appendChild(el("main", { class: "page" }, el("div", { class: "card empty-state" }, el("h2", {}, "Could not load the report"), el("p", {}, String(err.message || err)))));
