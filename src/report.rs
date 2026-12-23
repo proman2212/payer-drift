@@ -18,6 +18,7 @@ pub struct Report {
     pub files: Vec<FileRow>,
     pub warnings: Vec<String>,
     pub worklist: crate::worklist::Worklist,
+    pub rules: crate::rules::RuleBook,
 }
 
 #[derive(Serialize)]
@@ -524,7 +525,8 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
         baseline: ds.lines.iter().any(|l| l.remit < recent_start),
     };
 
-    let worklist = crate::worklist::build(all, &drifts);
+    let rules = crate::rules::mine(ds, &drifts);
+    let worklist = crate::worklist::build(all, &drifts, &rules);
     let mut files: Vec<FileRow> = all
         .files
         .iter()
@@ -569,5 +571,6 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
         files,
         warnings: all.warnings.iter().take(200).cloned().collect(),
         worklist,
+        rules,
     }
 }

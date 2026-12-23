@@ -6,7 +6,7 @@
 
 *"Meridian Mutual began denying 97110 with CO-97 on March 3, 2026."*
 
-**[Live demo](https://proman2212.github.io/payer-drift/)** · [Denial worklist](#the-denial-worklist) · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
+**[Live demo](https://proman2212.github.io/payer-drift/)** · [Denial worklist](#the-denial-worklist) · [Denial rules](#denial-rules) · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
 
 [![CI](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-2024_edition-b7410e)
@@ -24,6 +24,8 @@ Payer Drift reads the 835 ERA files you already receive (or a CSV export from yo
 
 It also turns every denial into work: a worklist that says why each claim was denied, which team usually fixes it, what it is likely worth, when the appeal window closes, and, once a later remittance arrives, whether the payer paid it.
 
+And it works out why each payer denies: *"Northwind Health denies 97110 with CO-151 when billed at 4 or more units"*, with the evidence, what the paid claims did differently and the fix, so the next claim goes out right.
+
 It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere. The same engine is also compiled to WebAssembly, so the [live demo](https://proman2212.github.io/payer-drift/) can read your own files inside the browser tab without uploading them.
 
 ## What it finds
@@ -35,8 +37,8 @@ From the included synthetic demo practice (fictional payers, generated data):
 | 🔴 | **Cobalt Life & Health** began denying **73721** with **CO-197** on October 7, 2026 | $2,444 / month |
 | 🔴 | **Meridian Mutual** began denying **97110** with **CO-97** on March 3, 2026 | $2,283 / month |
 | 🔴 | **Summit Shield** was denying claims with **CO-16** from September 22 until October 27, 2026 | $6,174 lost, resolved |
-| 🟠 | **Northwind Health** began paying **20 days slower** on October 28, 2026 | $16.4K held in A/R |
-| 🟡 | **Aurora Health Partners** cut the allowed amount for **99214** by **11.6%** on July 1, 2026 | $480 / month |
+| 🟠 | **Northwind Health** began paying **20 days slower** on October 28, 2026 | $16.2K held in A/R |
+| 🟡 | **Aurora Health Partners** cut the allowed amount for **99214** by **11.6%** on July 1, 2026 | $467 / month |
 | 🟢 | **Tidewater Medicaid Plan** stopped denying **97530** with **CO-151** on July 10, 2026 | $136 / month recovered |
 
 All six planted changes are found close to their true dates, with no false alarms, across every seed in the test suite.
@@ -69,13 +71,38 @@ Every denied or partly denied claim in your remittances, ready to work:
 - **What it's worth.** A likely-recovery rate per denial, learned from how often that payer paid the same kind of denial once it was worked, blended with a default for the cause. Denied amount times that rate gives the expected recovery, and the list is sorted by it.
 - **When it's due.** A deadline from the remittance date and the payer's appeal window (90 days by default; set each payer's own under *Appeal windows*). Priority rises as the deadline gets close: Urgent, High, Normal, Low.
 - **Outcomes without data entry.** When a later 835 decides the same claim again, the denial is marked *Paid later*, *Partly paid* or *Denied again* (with a link to the new denial), and the recovered amount is counted. Duplicates of a claim that was already paid are closed as *Original was paid*.
-- **Linked to payer changes.** Denials caused by a detected drift link to it, and each drift shows how many of its claims are still open.
+- **Linked to payer changes and rules.** Denials caused by a detected drift link to it, and each drift shows how many of its claims are still open. Denials that match a [denial rule](#denial-rules) are marked *Rule* and show the pattern and the fix for next time.
 - **Work it as a team.** Status, assignee and a notes log on each denial; select several to set status or assignee at once; views for *To work*, *Due in 14 days*, *Waiting on payer*, *Past deadline* and *Resolved*; filters by payer, cause, team and assignee; and search across claim numbers, codes and notes.
 - **Paperwork.** *Copy appeal letter* (or a cover letter for a corrected claim) fills in the claim, services, codes and amounts and leaves patient details as bracketed blanks. *Export CSV* gives the filtered list with deadlines, estimates, status and the last note.
 
 <img src="docs/worklist-light.webp" alt="One denial opened: priority, status and cause; amount denied, likely recovery and days left to appeal; link to the payer change it belongs to; the denied line with its reason and remark codes; what to do next" width="100%">
 
 Where your work is saved depends on how you run it. With your own files on your computer, it goes to `payer-drift-worklist.json` in the folder you start from (or `--worklist FILE`). In the live demo, and for the demo practice, it stays in your browser's local storage. The worklist is matched to denials by payer, claim number and remittance date, so it carries over when you load the same files again with new ones added.
+
+## Denial rules
+
+<img src="docs/rules-dark.webp" alt="Denial rules page: why payers deny, with rules found, the share of denied dollars they explain, payments at stake per month and matching denials to work, then a rule card for Meridian Mutual with its conditions, denial rates against comparison groups, and the fix" width="100%">
+
+Drifts tell you when a payer changed. Rules tell you what the payer does now, every time, so you can bill around it. For each payer and denial reason, Payer Drift searches the billing details on every line it decided: the procedure code or family (office visits, therapy), other codes on the same claim, modifiers present or missing, units, and days from service to decision. It keeps the few combinations that explain the denials and writes each one as a sentence:
+
+| Rule found in the demo | Denied | Elsewhere | Fix the paid claims show |
+|---|---|---|---|
+| Since March 3, 2026, **Meridian Mutual** denies **97110** with **CO-97** when billed with **97140** without modifier 59 | 41% | 1.1% of its other lines | With modifier 59 or an X modifier: 8% |
+| Since October 7, 2026, **Cobalt Life & Health** denies **73721** with **CO-197** | 74% | none | Get prior authorization |
+| **Northwind Health** denies **97110** with **CO-151** at 4 or more units | 78% | none | At 3 or fewer units: 0 of 1,598 denied |
+| **Aurora Health Partners** denies office visits with **CO-97** when billed with **20610** without modifier 25 | 89% | 0.9% | With modifier 25: 0 of 161 denied |
+| **Tidewater Medicaid Plan** denies **J3301** with **CO-96** | 84% | none | Not covered: tell the patient first |
+
+Each rule card shows:
+
+- **The evidence**: how often lines billed this way are denied, against the payer's other lines for the same code, the same lines at other payers, and the version that gets paid (with the modifier, at fewer units, filed sooner).
+- **The fix**, worded for the pattern: add modifier 59 or 25 when the service was separate, bill within the payer's unit limit, get the authorization, warn the patient about a non-covered item.
+- **What it costs**: what the denied lines would have paid at the payer's usual rate, per month, the billed charges denied, and whether the payer still does it (the last 90 days).
+- **Links** to the matching denials in the worklist (*Work 76 denials*), to the drift that started it, and to the claims behind it, with the method spelled out.
+
+*Copy billing checklist* gives your billing team the rules grouped by payer, ready to paste into a front-desk or coding checklist; *Export CSV* gives the same as a table. Each payer's profile lists its rules too.
+
+<img src="docs/rules-light.webp" alt="One rule opened in light mode: Aurora Health Partners denies office visits with CO-97 when billed with 20610 without modifier 25, 89% denied against 0% with modifier 25, the fix, the method and the six most recent claims" width="100%">
 
 ## Quick start
 
@@ -93,7 +120,7 @@ cd payer-drift
 cargo run --release -- serve --demo
 ```
 
-Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practice with six payers, 20 months, 661 remittance files and about 40,400 service lines, including resubmissions and appeals that the payers later paid or denied again. Every alert you see was planted in the generator, so you can check them against the truth in [`src/synth.rs`](src/synth.rs).
+Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practice with six payers, 20 months, 660 remittance files and about 40,500 service lines, including resubmissions and appeals that the payers later paid or denied again. Every alert and rule you see was planted in the generator, so you can check them against the truth in [`src/synth.rs`](src/synth.rs).
 
 ## Use your own data
 
@@ -110,7 +137,7 @@ There are three ways to load them:
 
 1. **In the browser, nothing installed.** Open the [live demo](https://proman2212.github.io/payer-drift/), go to **Data & method** and drop your files or a folder. The engine runs inside the tab as WebAssembly: the files are read on your device and never uploaded. Reload the page to clear them.
 2. **On your computer.** `cargo run --release -- serve --data ./remits` (a folder of 835s, a CSV, or both), or start with `--demo` and drop files on the Data page. They go only to the local server on `127.0.0.1`.
-3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts.
+3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, and `payer-drift rules --data payments.csv` the denial rules with their fixes.
 
 Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better. With less, the dashboard shows what it has read and says it is still learning rather than guessing.
 
@@ -150,6 +177,12 @@ payer-drift scan --data ./remits
 Prints the alerts to the terminal (`--json` for machine-readable output, `NO_COLOR` respected).
 
 ```bash
+payer-drift rules --data ./remits
+```
+
+Prints each payer's denial rules with the evidence and the fix (`--json` too).
+
+```bash
 payer-drift export --data ./remits --out report.html
 ```
 
@@ -178,6 +211,18 @@ Routine adjustments are ignored as signals: contractual write-offs (CO-45), dedu
 
 The baseline is learned from history **before** any active change, so a drift that has run for months does not leak into the payer's "normal".
 
+### Rule mining
+
+For each payer and each denial reason it uses at least 8 times, on first decisions only:
+
+1. **Window.** If a detected drift changed how the payer uses that reason, only lines from the change on are used (and the rule says *Since March 3*). An episode that ended starts the window after it, so a fixed glitch doesn't become a rule.
+2. **Candidates.** Conditions common among the denied lines: the code or code family, each other code on the claim, each modifier present, common modifiers missing (59 and its X variants count as one), units of at least 2 to 12, and 60 to 365 days to decision. Every rule names what is denied (a code, a family or any service) plus up to two conditions, and every combination is counted over bitsets of the payer's lines.
+3. **Tests.** A rule must explain at least 8 denials, be denied at least 25% of the time and at least 3× the payer's usual rate for that reason, and pass a likelihood-ratio test corrected for every combination tried. Each added condition must separate: the lines it leaves out must be denied clearly less often, so a rule never carries a condition that doesn't matter.
+4. **Choice.** Greedy cover picks up to three rules per reason by excess denials explained, each covering denials the earlier ones don't. A rule takes one more condition when that keeps nearly all its denials and sharpens it (usually the missing modifier, which is then the fix). Patterns not seen in 120 days are dropped.
+5. **Context.** The same conditions at other payers, the payer's other lines for the same code, the version that gets paid, and the dollar value of the denials at the payer's median allowed per unit.
+
+On the demo, the five planted rules are found with their exact conditions on every seed in the tests, and nothing else is.
+
 ### 835 parsing
 
 - Delimiters are read from the ISA header, so non-standard element, component and segment separators work.
@@ -204,8 +249,9 @@ Claim numbers and payer claim numbers do appear in the evidence tables, since th
 - **Overview**: revenue at risk each month and where it comes from, the denials waiting to be worked, active and resolved drifts, a timeline of every onset by payer, and a feed you can filter by status, payer or free text.
 - **Drift detail**: the full explanation above, with *Acknowledge* (remembered in your browser), *Copy brief* for an email or ticket, and *CSV* of affected claims.
 - **Worklist**: every denial with its cause, team, deadline, likely recovery and outcome, and a panel to work it (above).
+- **Rules**: why each payer denies, with the evidence, the fix, payments at stake and links to the matching denials (above).
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
-- **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, and adjustment reasons then and now.
+- **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, adjustment reasons then and now, and the payer's denial rules.
 - **Data & method**: drop files or a whole folder, download the CSV template with its column guide, the files loaded with any reading notes, and the method in plain language.
 
 Dark and light themes that follow your system (press `t` to switch), a command palette (`⌘K` / `Ctrl K`) that also finds claims by number, `/` to search, `j` / `k` to move through alerts and denials (`Enter` opens one, `x` selects it, `Esc` closes), keyboard-navigable charts, and layouts from phone to ultrawide. It respects reduced motion, high-contrast mode and printing.
@@ -215,6 +261,7 @@ Dark and light themes that follow your system (press `t` to switch), a command p
 ```text
 payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835] [--worklist FILE | --no-save]
 payer-drift scan    [--data PATH ...] [--demo] [--json]
+payer-drift rules   [--data PATH ...] [--demo] [--json]   # why each payer denies, and the fix
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
 payer-drift demo    [--out demo-835] [--csv]  # write the synthetic practice as .835 files, or one CSV
 payer-drift convert --data PATH [--out remittance-lines.csv]  # 835s to the CSV template
@@ -227,7 +274,7 @@ Without `--data`, commands use the synthetic demo practice.
 
 `serve` saves the worklist to `payer-drift-worklist.json` in the current folder once your own files are loaded. `--worklist FILE` saves somewhere else (for the demo too), and `--no-save` keeps it in the browser only.
 
-The server also exposes `GET /api/report` (the full report as JSON, worklist included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
+The server also exposes `GET /api/report` (the full report as JSON, worklist and rules included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
 
 ## Project layout
 
@@ -242,6 +289,7 @@ src/
   detect.rs    Drift detection, episodes, rollup, sizing, explanations
   report.rs    Payer profiles, KPIs and the JSON report the UI renders
   worklist.rs  Denials to work: causes, outcomes from later remittances, recovery estimates
+  rules.rs     Rule mining: why each payer denies, with evidence and the fix
   workstate.rs Saved statuses, assignees, notes and appeal windows
   codes.rs     CARC, RARC and procedure descriptions, denial causes and the action playbooks
   synth.rs     Deterministic generator for the fictional demo practice
@@ -265,7 +313,7 @@ cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, and that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them.
+The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, and that rule mining finds the five planted payer rules with their exact conditions and nothing else.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 

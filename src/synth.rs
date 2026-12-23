@@ -335,6 +335,9 @@ struct Adjudicated {
 
 pub fn generate(seed: u64) -> Vec<SynthFile> {
     let mut r = Rand(ChaCha8Rng::seed_from_u64(seed));
+    // Steady payer rules and the billing slips they catch draw from their own
+    // stream, so the main stream (and every planted change) is untouched.
+    let mut rr = Rand(ChaCha8Rng::seed_from_u64(seed ^ 0x0007_A11E_5EED));
     let specs = payers();
     let start = d(START.0, START.1, START.2);
     let last_dos = d(LAST_DOS.0, LAST_DOS.1, LAST_DOS.2);
@@ -388,7 +391,7 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
             if remit > last_remit {
                 continue;
             }
-            let adj = adjudicate(&mut r, p, draft, remit);
+            let adj = adjudicate(&mut r, &mut rr, p, draft, remit);
             book.entry((pi, remit)).or_default().push(adj);
         }
         day += Duration::days(1);
@@ -410,7 +413,25 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
     files
 }
 
-fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) -> Adjudicated {
+fn adjudicate(
+    r: &mut Rand,
+    rr: &mut Rand,
+    p: &PayerSpec,
+    mut draft: ClaimDraft,
+    remit: NaiveDate,
+) -> Adjudicated {
+    // Billing slips any practice makes now and then: a fourth unit of
+    // exercise, or the E/M billed with an injection but without modifier 25.
+    let has_20610 = draft.lines.iter().any(|l| l.code == "20610");
+    for line in draft.lines.iter_mut() {
+        let slip = rr.u();
+        if line.code == "97110" && line.units == 3.0 && slip < 0.12 {
+            line.units = 4.0;
+        }
+        if has_20610 && is_em(line.code) && slip < 0.25 {
+            line.mods.retain(|m| *m != "25");
+        }
+    }
     let has_97140 = draft.lines.iter().any(|l| l.code == "97140");
     let (sg0, sg1) = planted::summit_glitch();
     let claim_glitch = p.id == "SMMT7" && remit >= sg0 && remit < sg1 && r.chance(0.21);
@@ -502,6 +523,25 @@ fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) 
                     denial = Some(reason);
                     break;
                 }
+            }
+        }
+        // Steady payer rules, in force for the whole history: Northwind caps
+        // 97110 at three units, Aurora bundles an E/M into a same-day
+        // injection unless it carries modifier 25, and Tidewater does not
+        // cover triamcinolone.
+        let rule = rr.u();
+        if denial.is_none() {
+            if p.id == "NWHLT" && code == "97110" && line.units >= 4.0 && rule < 0.9 {
+                denial = Some(("CO", "151", Some("N362")));
+            } else if p.id == "AURHP"
+                && is_em(code)
+                && has_20610
+                && !line.mods.contains(&"25")
+                && rule < 0.9
+            {
+                denial = Some(("CO", "97", Some("N20")));
+            } else if p.id == "TDWMC" && code == "J3301" && rule < 0.85 {
+                denial = Some(("CO", "96", Some("N130")));
             }
         }
 
@@ -637,7 +677,10 @@ fn work_denials(
             for (ln, d) in c.denied.iter().enumerate() {
                 charge_t += d.charge;
                 let mut mods = d.mods.clone();
-                if won && d.denial.1 == "97" && !mods.contains(&"59") {
+                if won && d.denial.1 == "97" && is_em(d.code) && !mods.contains(&"25") {
+                    // Corrected: a separately identifiable visit.
+                    mods.push("25");
+                } else if won && d.denial.1 == "97" && !mods.contains(&"59") {
                     // Corrected with the distinct-service modifier.
                     mods.push("59");
                 }

@@ -107,6 +107,8 @@ pub fn rarc_label(code: &str) -> &'static str {
             "Claim contains incomplete or invalid information; no appeal rights (unprocessable)"
         }
         "N4" => "Missing, incomplete or invalid prior insurance carrier EOB",
+        "N20" => "Service not payable with other service rendered on the same date",
+        "N130" => "Consult plan benefit documents for restrictions on this service",
         "N54" => "Claim information is inconsistent with pre-certified or authorized services",
         "N115" => "Decision based on a Local Coverage Determination (LCD)",
         "N290" => "Missing, incomplete or invalid rendering provider identifier",

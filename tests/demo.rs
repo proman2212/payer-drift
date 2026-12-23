@@ -136,6 +136,66 @@ fn demo_worklist_tracks_outcomes_and_links_drifts() {
         .filter(|i| i.drift.as_deref() == Some(co97.id.as_str()))
         .count();
     assert!(linked > 10, "{linked} denials linked to the CO-97 drift");
+
+    // Denials that match a mined payer rule point to it.
+    let northwind = report
+        .rules
+        .rules
+        .iter()
+        .find(|r| r.payer_id == "NWHLT")
+        .expect("Northwind rule");
+    let matched: Vec<_> = wl
+        .items
+        .iter()
+        .filter(|i| i.rule.as_deref() == Some(northwind.id.as_str()))
+        .collect();
+    assert!(matched.len() > 30, "{} items match the rule", matched.len());
+    assert!(
+        matched.iter().all(|i| i.payer_id == "NWHLT"
+            && i.lines.iter().any(|l| l.code == "97110" && l.units >= 4.0))
+    );
+}
+
+#[test]
+fn rule_mining_finds_the_steady_payer_rules_on_every_seed() {
+    for seed in [835, 1, 2, 3, 4] {
+        let ds = demo_dataset(seed);
+        let report = payer_drift::report::build(&ds, &Config::default());
+        let rules = &report.rules.rules;
+        let names: Vec<_> = rules.iter().map(|r| r.headline.as_str()).collect();
+        assert_eq!(rules.len(), 5, "seed {seed}: {names:#?}");
+        let has = |payer: &str, carc: &str, conds: &[&str]| {
+            rules.iter().any(|r| {
+                r.payer_id == payer
+                    && r.carc == carc
+                    && r.conditions.len() == conds.len()
+                    && r.conditions
+                        .iter()
+                        .zip(conds)
+                        .all(|(c, want)| format!("{}={}", c.kind, c.value) == *want)
+            })
+        };
+        assert!(
+            has("NWHLT", "CO-151", &["code=97110", "units=4"]),
+            "seed {seed}: {names:#?}"
+        );
+        assert!(
+            has("AURHP", "CO-97", &["family=em", "with=20610", "lacks=25"]),
+            "seed {seed}: {names:#?}"
+        );
+        assert!(
+            has("TDWMC", "CO-96", &["code=J3301"]),
+            "seed {seed}: {names:#?}"
+        );
+        assert!(
+            has("MRDN1", "CO-97", &["code=97110", "with=97140", "lacks=59"]),
+            "seed {seed}: {names:#?}"
+        );
+        assert!(
+            has("CBLT2", "CO-197", &["code=73721"]),
+            "seed {seed}: {names:#?}"
+        );
+    }
 }
 
 #[test]

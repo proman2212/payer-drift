@@ -199,7 +199,8 @@ const store = {
   },
 };
 
-const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null });
+const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null, rule: null });
+const rulesDefaults = () => ({ payer: "all", cat: "all", q: "", sort: "monthly" });
 
 const state = {
   report: null,
@@ -218,6 +219,8 @@ const state = {
   local: false,
   // denial worklist filters and selection
   wl: wlDefaults(),
+  // rules page filters
+  rules: rulesDefaults(),
 };
 
 const app = document.getElementById("app");
@@ -284,6 +287,7 @@ function parseRoute() {
   if (name === "payer" && id) return { name: "payer", id };
   if (name === "data") return { name: "data" };
   if (name === "worklist") return { name: "worklist", key: id };
+  if (name === "rules") return { name: "rules", id };
   return { name: "overview" };
 }
 
@@ -324,6 +328,7 @@ function topbar(route) {
         { class: "nav", "aria-label": "Primary" },
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
         link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
+        link("#/rules", "Rules", route.name === "rules"),
         link("#/payers", "Payers", route.name === "payers" || route.name === "payer"),
         link("#/data", el("span", {}, "Data", el("span", { class: "nav-long" }, " & method")), route.name === "data"),
       ),
@@ -1100,6 +1105,8 @@ function renderDetail(first) {
   }
   const what = el("div", { class: "panel" }, el("h5", {}, icon("checkCircle", "i sm"), "What to do"), el("ol", { class: "steps" }, ...d.playbook.map((s) => el("li", {}, el("span", {}, s)))));
   card.appendChild(el("div", { class: "cols" }, why, what));
+  const ruleLink = driftRuleLink(d);
+  if (ruleLink) card.appendChild(ruleLink);
   const wlLink = driftWorklistLink(d);
   if (wlLink) card.appendChild(wlLink);
 
@@ -1415,7 +1422,7 @@ function payerPage(id) {
       ...mine.map((d) => el("button", { type: "button", class: "mini-drift", onclick: () => go(`#/drift/${encodeURIComponent(d.id)}`) }, el("span", { style: { marginTop: "2px" } }, badge(d.severity)), el("span", {}, el("div", { class: "t" }, d.headline), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${moveText(d)} · ${impactText(d)}`)))),
     ),
   );
-  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard)));
+  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard, payerRulesCard(p))));
   requestAnimationFrame(() => lineChart(paidHost, { points: p.weekly.map((w) => ({ t: w.t, v: w.paid, n: w.lines })), metric: "money", height: 220, label: "Weekly payments" }));
   return page;
 }
@@ -1958,6 +1965,7 @@ let wlCache = null;
 function resetWorklist() {
   closeDrawer();
   state.wl = wlDefaults();
+  state.rules = rulesDefaults();
   wlCache = null;
   work.load().then(() => {
     wlCache = null;
@@ -2018,6 +2026,7 @@ function wlFiltered(rows, except) {
     if (f.who === "_none" && r.rec?.assignee) return false;
     if (f.who !== "all" && f.who !== "_none" && (r.rec?.assignee || "") !== f.who) return false;
     if (f.drift && r.it.drift !== f.drift) return false;
+    if (f.rule && r.it.rule !== f.rule) return false;
     if (q && !q.split(/\s+/).every((t) => r.hay.includes(t))) return false;
     return true;
   });
@@ -2223,6 +2232,7 @@ function renderWlTable() {
   const list = wlSorted(wlFiltered(worklistRows()));
   wlRefs.list = list;
   const drift = state.wl.drift ? driftById(state.wl.drift) : null;
+  const rule = state.wl.rule ? ruleById(state.wl.rule) : null;
   host.appendChild(
     el(
       "div",
@@ -2234,6 +2244,7 @@ function renderWlTable() {
         el("p", { class: "card-sub" }, `${fmtMoney(sumOf(list, (r) => r.it.denied), { cents: false })} denied`, sumOf(list, (r) => r.expected) > 0 ? ` · ${fmtMoney(sumOf(list, (r) => r.expected))} expected recovery` : ""),
       ),
       drift ? el("button", { class: "chip-filter", type: "button", onclick: () => { state.wl.drift = null; refreshWorklist(); }, title: "Show all drifts" }, icon("activity", "i xs"), el("span", {}, `From: ${drift.headline}`), icon("x", "i xs")) : null,
+      rule ? el("button", { class: "chip-filter", type: "button", onclick: () => { state.wl.rule = null; refreshWorklist(); }, title: "Show denials from every rule" }, icon("flask", "i xs"), el("span", {}, `Rule: ${rule.headline}`), icon("x", "i xs")) : null,
     ),
   );
   if (!list.length) {
@@ -2286,7 +2297,7 @@ function wlRow(r) {
     el("td", { class: "cb", onclick: (e) => e.stopPropagation() }, el("input", { type: "checkbox", tabindex: -1, "aria-label": `Select claim ${it.claim}`, checked: sel ? "" : null, onchange: () => toggleSel(it.key) })),
     el("td", { class: "pri" }, r.priority ? priorityBadge(r.priority) : el("span", { class: "faint" }, "—")),
     el("td", {}, el("div", { class: "mono strong" }, it.claim), el("div", { class: "sub" }, r.payer, it.dos ? ` · seen ${fmtDate(it.dos, "md")}` : "")),
-    el("td", { class: "wrap" }, el("div", {}, el("span", { class: "token" }, it.reason), " ", el("span", { class: "mono" }, codesText(it)), it.repeat ? el("span", { class: "again", title: "Denied again after a resubmission or appeal" }, "again") : null), el("div", { class: "sub" }, r.cat.label, " · ", r.cat.team)),
+    el("td", { class: "wrap" }, el("div", {}, el("span", { class: "token" }, it.reason), " ", el("span", { class: "mono" }, codesText(it)), it.repeat ? el("span", { class: "again", title: "Denied again after a resubmission or appeal" }, "again") : null), el("div", { class: "sub" }, r.cat.label, " · ", r.cat.team, it.rule ? el("span", { class: "rule-mark", title: `Matches a payer rule: ${ruleById(it.rule)?.headline || ""}` }, icon("flask", "i xs"), "Rule") : null)),
     el("td", { class: "num" }, el("div", { class: "strong" }, fmtMoney(it.denied, { cents: true })), el("div", { class: "sub" }, amountSub)),
     el("td", {}, deadline),
     el("td", {}, statusPill(r), r.rec?.assignee ? el("div", { class: "sub" }, r.rec.assignee) : null),
@@ -2486,6 +2497,18 @@ function fillDrawer(panel, r) {
       ),
     );
   }
+  const rule = it.rule ? ruleById(it.rule) : null;
+  if (rule) {
+    panel.appendChild(
+      el(
+        "a",
+        { class: "dh-drift", href: ruleUrl(rule) },
+        icon("flask", "i sm"),
+        el("span", {}, el("strong", {}, "Matches a payer rule. "), rule.headline, " ", el("span", { class: "dh-ev" }, ruleEvidence(rule))),
+        icon("arrowRight", "i sm"),
+      ),
+    );
+  }
 
   // Why
   const why = el("section", { class: "dh-sec" }, el("h4", {}, "Why it was denied"));
@@ -2513,7 +2536,9 @@ function fillDrawer(panel, r) {
 
   // What to do
   const todo = el("section", { class: "dh-sec" }, el("h4", {}, "What to do"), el("p", { class: "dh-action" }, el("strong", {}, r.cat.action), el("span", { class: "faint" }, ` · usually ${r.cat.team}`)), el("p", {}, r.cat.detail));
-  if (it.category === "coding" && it.also?.length && it.lines.some((l) => (l.reasons || []).some(([k]) => /-(97|234|236|231)$/.test(k)))) {
+  if (rule) {
+    todo.appendChild(el("p", { class: "tip" }, icon("bulb", "i sm"), el("span", {}, el("strong", {}, "To stop it next time. "), rule.action)));
+  } else if (it.category === "coding" && it.also?.length && it.lines.some((l) => (l.reasons || []).some(([k]) => /-(97|234|236|231)$/.test(k)))) {
     const with_ = it.also.map((a) => a[0]).join(", ");
     todo.appendChild(el("p", { class: "tip" }, icon("bulb", "i sm"), el("span", {}, `Billed with ${with_} on the same claim. If the services were separate (different time blocks or body areas), a corrected claim with modifier 59 or XE, XP, XS, XU is the usual fix.`)));
   }
@@ -2756,9 +2781,360 @@ function driftWorklistLink(d) {
   const todo = rows.filter((r) => r.bucket === "todo");
   return el(
     "button",
-    { class: "dh-drift as-btn", type: "button", onclick: () => { Object.assign(state.wl, { view: "all", drift: d.id, payer: "all", cat: "all", team: "all", who: "all", q: "", shown: 50 }); go("#/worklist"); } },
+    { class: "dh-drift as-btn", type: "button", onclick: () => { Object.assign(state.wl, { view: "all", drift: d.id, rule: null, payer: "all", cat: "all", team: "all", who: "all", q: "", shown: 50 }); go("#/worklist"); } },
     icon("table", "i sm"),
     el("span", {}, el("strong", {}, `${plural(rows.length, "denied claim")} from this change are in the worklist. `), todo.length ? `${fmtInt(todo.length)} still to work, ${fmtMoney(sumOf(todo, (r) => r.it.denied))} denied.` : "None left to work."),
+    icon("arrowRight", "i sm"),
+  );
+}
+
+/* ================================================================= rules */
+
+const RULE_SORTS = {
+  monthly: "Payments at stake",
+  rate: "Denial rate",
+  denied: "Most denials",
+  recent: "Most recent",
+};
+const COND_ICON = { code: "file", family: "grid", with: "copy", mod: "check", lacks: "ban", units: "up", lag: "clock" };
+
+const ruleBook = () => state.report.rules || null;
+const ruleList = () => ruleBook()?.rules || [];
+const ruleById = (id) => ruleList().find((r) => r.id === id);
+const ruleUrl = (r) => `#/rules/${encodeURIComponent(r.id)}`;
+
+function ruleWork(r) {
+  if (!state.report.worklist) return { all: [], todo: [] };
+  const all = worklistRows().filter((w) => w.it.rule === r.id);
+  return { all, todo: all.filter((w) => w.bucket === "todo") };
+}
+
+function ruleEvidence(r) {
+  return `Denied ${fmtPct(r.rate, 0)} of the time (${fmtInt(r.denied)} of ${fmtInt(r.matched)})${r.fix ? `; ${r.fix.label.charAt(0).toLowerCase()}${r.fix.label.slice(1)}, ${fmtPct(r.fix.rate, 0)}` : ""}.`;
+}
+
+function rulesFiltered() {
+  const f = state.rules;
+  const q = f.q.trim().toLowerCase();
+  const list = ruleList().filter((r) => {
+    if (f.payer !== "all" && r.payer_id !== f.payer) return false;
+    if (f.cat !== "all" && r.category !== f.cat) return false;
+    if (q) {
+      const hay = [r.headline, r.carc, r.carc_label, r.payer, r.action, ...r.conditions.map((c) => c.label)].join(" ").toLowerCase();
+      if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+  const by = {
+    monthly: (a, b) => b.monthly - a.monthly,
+    rate: (a, b) => b.rate - a.rate,
+    denied: (a, b) => b.denied - a.denied,
+    recent: (a, b) => b.last_seen.localeCompare(a.last_seen) || b.monthly - a.monthly,
+  };
+  return list.sort(by[f.sort] || by.monthly);
+}
+
+let rulesRefs = null;
+
+function rulesPage(route) {
+  const book = ruleBook();
+  const r = state.report;
+  const page = el("main", { class: "page", id: "main" });
+  const rules = book?.rules || [];
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("flask", "i sm"), "Denial rules"),
+        el("h1", {}, "Why payers ", el("em", {}, "deny"), "."),
+        el("p", {}, "Patterns mined from every denial: what each payer denies, the billing detail that sets it off, and what the claims it paid did differently. A rule is kept only when each condition clearly separates denied lines from paid ones and the pattern is too strong to be chance."),
+        el("p", { class: "source-line" }, icon("database", "i sm"), `Learned from ${fmtInt(r.meta.lines)} service lines, first decisions only`, book?.as_of ? ` · through ${fmtDate(book.as_of, "long")}` : ""),
+      ),
+      rules.length
+        ? el(
+            "div",
+            { class: "btn-row" },
+            el("button", { class: "btn", type: "button", onclick: copyChecklist }, icon("copy", "i sm"), "Copy billing checklist"),
+            el("button", { class: "btn", type: "button", onclick: exportRules }, icon("download", "i sm"), "Export CSV"),
+          )
+        : null,
+    ),
+  );
+  if (!book) {
+    page.appendChild(el("div", { class: "card empty-state" }, el("h2", {}, "No rules in this report"), el("p", {}, "This report was made by an older version of Payer Drift.")));
+    return page;
+  }
+  const todo = [...new Map(rules.flatMap((x) => ruleWork(x).todo).map((w) => [w.it.key, w])).values()];
+  const payers = new Set(rules.map((x) => x.payer_id)).size;
+  const share = book.denied_12m > 0 ? book.explained_12m / book.denied_12m : 0;
+  const tile = (label, ic, value, small, sub) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
+  page.appendChild(
+    el(
+      "section",
+      { class: "kpis", "aria-label": "Rule figures" },
+      tile("Rules found", "flask", fmtInt(rules.length), null, rules.length ? `Across ${plural(payers, "payer")}` : "Not enough repeated denials yet"),
+      tile("Denials explained", "checkCircle", book.denied_12m > 0 ? fmtPct(share, 0) : "—", null, book.denied_12m > 0 ? `${fmtMoney(book.explained_12m)} of ${fmtMoney(book.denied_12m)} denied in 12 months` : "No denials in the last 12 months"),
+      tile("Payments at stake", "dollar", fmtMoney(sumOf(rules, (x) => x.monthly)), "/ month", "What denials matching these rules would have paid"),
+      tile("Matching denials to work", "table", fmtInt(todo.length), null, todo.length ? `${fmtMoney(sumOf(todo, (w) => w.it.denied))} denied, open in the worklist` : "None open in the worklist"),
+    ),
+  );
+  if (!rules.length) {
+    page.appendChild(
+      el(
+        "div",
+        { class: "card empty-state" },
+        el("h2", {}, "No payer rules yet"),
+        el("p", {}, "A rule needs at least 8 denials with the same reason from one payer that a billing detail explains: a code, a code billed alongside, a missing modifier, the number of units or the time to decision. Add more remittance history and patterns will show up here."),
+      ),
+    );
+    return page;
+  }
+  const toolbar = el("div", { class: "toolbar", role: "group", "aria-label": "Rule filters" });
+  const listHost = el("section", { class: "rules-list", "aria-label": "Payer rules" });
+  page.append(toolbar, listHost);
+  rulesRefs = { page, toolbar, listHost };
+  buildRulesToolbar();
+  renderRules();
+  if (route.id) requestAnimationFrame(() => focusRule(route.id));
+  return page;
+}
+
+function buildRulesToolbar() {
+  const host = rulesRefs.toolbar;
+  const f = state.rules;
+  const rules = ruleList();
+  const opt = (v, label) => el("option", { value: v }, label);
+  const sel = (label, key, options) => {
+    const s = el("select", { class: "select", "aria-label": label, onchange: (e) => { state.rules[key] = e.target.value; renderRules(); } }, ...options);
+    s.value = f[key];
+    return s;
+  };
+  const payers = state.report.payers.filter((p) => rules.some((x) => x.payer_id === p.id));
+  const cats = [...new Set(rules.map((x) => x.category))].map((id) => wlCategory(id));
+  const search = el("input", { class: "search-input", type: "search", placeholder: "Code, modifier, reason…", "aria-label": "Search rules", value: f.q, oninput: (e) => { state.rules.q = e.target.value; renderRules(); } });
+  host.append(
+    sel("Filter by payer", "payer", [opt("all", "All payers"), ...payers.map((p) => opt(p.id, p.name))]),
+    sel("Filter by cause", "cat", [opt("all", "All causes"), ...cats.map((c) => opt(c.id, c.label))]),
+    sel("Sort", "sort", Object.entries(RULE_SORTS).map(([k, label]) => opt(k, `Sort: ${label}`))),
+    el("div", { class: "search-wrap" }, icon("search", "i sm"), search),
+  );
+  rulesRefs.search = search;
+}
+
+function renderRules() {
+  if (!rulesRefs) return;
+  const host = rulesRefs.listHost;
+  host.textContent = "";
+  const list = rulesFiltered();
+  if (!list.length) {
+    host.appendChild(el("div", { class: "card wl-empty" }, icon("search"), el("p", {}, "No rules match these filters.")));
+    return;
+  }
+  host.append(...list.map(ruleCard));
+}
+
+function ruleCard(r) {
+  const cat = wlCategory(r.category);
+  const w = ruleWork(r);
+  const drift = r.drift ? driftById(r.drift) : null;
+  const ev = [
+    { label: el("b", {}, "Billed as in the rule"), t: r, main: true },
+    r.fix ? { label: el("span", { class: "ev-fix" }, icon("check", "i xs"), r.fix.label), t: r.fix, fix: true } : null,
+    r.contrast && !(r.fix && r.fix.n === r.contrast.n && r.fix.k === r.contrast.k) ? { label: r.contrast.label, t: r.contrast } : { label: r.rest.label, t: r.rest },
+    r.others ? { label: r.others.label, t: r.others } : null,
+  ].filter(Boolean);
+  const k = (t) => t.k ?? t.denied;
+  const n = (t) => t.n ?? t.matched;
+  const evidence = el(
+    "div",
+    { class: "evidence", role: "table", "aria-label": `How often ${r.payer} denies with ${r.carc}` },
+    el("div", { class: "ev-row ev-head", role: "row" }, el("span", { role: "columnheader" }, "Lines"), el("span", { role: "columnheader", "aria-hidden": "true" }), el("span", { role: "columnheader", class: "num" }, "Denied"), el("span", { role: "columnheader", class: "num" }, "Of")),
+    ...ev.map((e) =>
+      el(
+        "div",
+        { class: `ev-row${e.main ? " main" : ""}${e.fix ? " fix" : ""}`, role: "row" },
+        el("span", { class: "ev-label", role: "cell" }, e.label),
+        el("span", { class: "ev-bar", role: "cell", "aria-hidden": "true" }, el("i", { style: { width: `${Math.max(e.t.rate > 0 ? 0.8 : 0, e.t.rate * 100)}%` } })),
+        el("span", { class: "ev-rate", role: "cell" }, fmtPct(e.t.rate, e.t.rate > 0 && e.t.rate < 0.1 ? 1 : 0)),
+        el("span", { class: "ev-n", role: "cell" }, `${fmtInt(k(e.t))} of ${fmtInt(n(e.t))}`),
+      ),
+    ),
+  );
+  const recent = r.recent.n
+    ? `${fmtInt(r.recent.k)} of ${fmtInt(r.recent.n)} denied`
+    : "No matching claims";
+  const workBtn = w.all.length
+    ? el(
+        "button",
+        { class: "btn", type: "button", onclick: () => { Object.assign(state.wl, { view: w.todo.length ? "todo" : "all", rule: r.id, drift: null, payer: "all", cat: "all", team: "all", who: "all", q: "", shown: 50 }); go("#/worklist"); } },
+        icon("table", "i sm"),
+        w.todo.length ? `Work ${plural(w.todo.length, "denial")}` : `See ${plural(w.all.length, "denial")}`,
+      )
+    : null;
+  const examples = r.examples.map((x) => {
+    const key = `${r.payer_id}|${x.claim}|${x.remit}`;
+    const inList = state.report.worklist && worklistRows().some((row) => row.it.key === key);
+    return el(
+      "tr",
+      {},
+      el("td", {}, inList ? el("a", { href: `#/worklist/${encodeURIComponent(key)}`, class: "mono" }, x.claim) : el("span", { class: "mono" }, x.claim)),
+      el("td", {}, x.dos ? fmtDate(x.dos) : "—"),
+      el("td", {}, fmtDate(x.remit)),
+      el("td", {}, el("span", { class: "mono" }, x.code + (x.mods ? `:${x.mods}` : "")), x.units && x.units !== 1 ? el("span", { class: "faint" }, ` × ${fmtInt(x.units)}`) : null),
+      el("td", { class: "num" }, fmtMoney(x.billed, { cents: true })),
+      el("td", { class: "num" }, fmtMoney(x.denied, { cents: true })),
+    );
+  });
+  return el(
+    "article",
+    { class: "card rule", "data-id": r.id, id: `rule-${r.id.replace(/[^A-Za-z0-9]+/g, "-")}` },
+    el(
+      "div",
+      { class: "rule-main" },
+      el(
+        "div",
+        { class: "rule-top" },
+        el("a", { class: "rt-payer", href: `#/payer/${encodeURIComponent(r.payer_id)}` }, icon("building", "i xs"), r.payer),
+        el("span", { class: "faint" }, "·"),
+        el("span", {}, cat.label),
+        el("span", { class: "faint" }, "·"),
+        el("span", { class: "token", title: r.carc_label }, r.carc),
+        el("span", { class: "rt-carc" }, r.carc_label),
+      ),
+      headlineNode(r, "h2"),
+      el("div", { class: "conds", "aria-label": "Conditions" }, ...r.conditions.map((c) => el("span", { class: `cond ${c.kind}` }, icon(COND_ICON[c.kind] || "info", "i xs"), c.label))),
+      evidence,
+      el("div", { class: "rule-fix" }, icon("bulb", "i sm"), el("p", {}, el("b", {}, "Fix. "), r.action)),
+    ),
+    el(
+      "aside",
+      { class: "rule-side" },
+      el("div", {}, el("div", { class: "rs-money" }, fmtMoney(r.monthly), el("small", {}, "/ month")), el("div", { class: "rs-sub" }, "in payments at stake")),
+      el(
+        "dl",
+        { class: "rs-facts" },
+        el("div", {}, el("dt", {}, "Denied"), el("dd", {}, `${plural(r.denied, "line")}`)),
+        el("div", {}, el("dt", {}, "Billed charges"), el("dd", {}, fmtMoney(r.denied_amount))),
+        el("div", {}, el("dt", {}, "Last 90 days"), el("dd", {}, recent)),
+        el("div", {}, el("dt", {}, "Last seen"), el("dd", {}, fmtDate(r.last_seen))),
+        el("div", { title: `${fmtPct(r.rest.rate, 1)} of ${r.payer}'s other lines are denied with ${r.carc}` }, el("dt", {}, "Vs. other lines"), el("dd", {}, r.rest.rate > 0 ? (r.rate / r.rest.rate >= 100 ? "Over 100× as often" : `${fmtInt(Math.round(r.rate / r.rest.rate))}× as often`) : "Only here")),
+      ),
+      el("div", { class: "rs-actions" }, workBtn, drift ? el("a", { class: "btn ghost", href: `#/drift/${encodeURIComponent(drift.id)}` }, icon("activity", "i sm"), "See the change") : null),
+    ),
+    el(
+      "details",
+      { class: "rule-more" },
+      el("summary", {}, icon("right", "i xs"), "Examples and method"),
+      el(
+        "div",
+        { class: "rm-body" },
+        el("p", { class: "rm-method" }, r.method),
+        examples.length
+          ? el(
+              "div",
+              { class: "table-x" },
+              el(
+                "table",
+                { class: "data-table" },
+                el("thead", {}, el("tr", {}, el("th", {}, "Claim"), el("th", {}, "Service"), el("th", {}, "Decided"), el("th", {}, "Line"), el("th", { class: "num" }, "Billed"), el("th", { class: "num" }, "Denied"))),
+                el("tbody", {}, ...examples),
+              ),
+            )
+          : null,
+      ),
+    ),
+  );
+}
+
+function focusRule(id) {
+  const card = rulesRefs?.listHost.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!card) return;
+  card.scrollIntoView({ block: "start", behavior: state.reduceMotion ? "auto" : "smooth" });
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 2200);
+}
+
+function checklistText() {
+  const book = ruleBook();
+  const by = new Map();
+  for (const r of ruleList()) {
+    if (!by.has(r.payer)) by.set(r.payer, []);
+    by.get(r.payer).push(r);
+  }
+  const lines = [`Payer rules to check before billing (Payer Drift, through ${fmtDate(book.as_of, "long")})`, ""];
+  for (const [payer, list] of by) {
+    lines.push(payer);
+    for (const r of list) {
+      lines.push(`  - ${r.scope}: denied with ${r.carc} ${fmtPct(r.rate, 0)} of the time${r.since ? ` since ${fmtDate(r.since, "long")}` : ""}.`);
+      lines.push(`    Fix: ${r.action}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trimEnd();
+}
+
+async function copyChecklist() {
+  if (await copyText(checklistText())) toast("Billing checklist copied");
+}
+
+function exportRules() {
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const head = ["payer", "payer_id", "reason", "applies_to", "since", "lines", "denied", "denial_rate", "rate_elsewhere_at_payer", "fix_evidence", "payments_at_stake_per_month", "billed_denied", "last_seen", "fix"];
+  const rows = ruleList().map((r) => [
+    r.payer,
+    r.payer_id,
+    r.carc,
+    r.scope,
+    r.since || "",
+    r.matched,
+    r.denied,
+    r.rate.toFixed(4),
+    r.rest.rate.toFixed(4),
+    r.fix ? `${r.fix.label}: ${r.fix.k} of ${r.fix.n} denied` : "",
+    r.monthly.toFixed(2),
+    r.denied_amount.toFixed(2),
+    r.last_seen,
+    r.action,
+  ]);
+  const csv = [head, ...rows].map((row) => row.map(esc).join(",")).join("\n");
+  const a = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: "payer-rules.csv" });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+}
+
+function payerRulesCard(p) {
+  const list = ruleList().filter((r) => r.payer_id === p.id);
+  if (!ruleBook()) return null;
+  return el(
+    "section",
+    { class: "card", style: { marginTop: "18px" } },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Denial rules"), el("p", { class: "card-sub" }, list.length ? `${plural(list.length, "pattern")} this payer denies by` : "No steady pattern found in this payer's denials."))),
+    list.length
+      ? el(
+          "div",
+          { class: "mini-drifts" },
+          ...list.map((r) => el("a", { class: "mini-drift", href: ruleUrl(r) }, el("span", { class: "mr-icon" }, icon("flask", "i sm")), el("span", {}, el("div", { class: "t" }, r.headline), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${fmtPct(r.rate, 0)} denied vs ${fmtPct(r.rest.rate, 1)} otherwise · ${fmtMoney(r.monthly)}/mo`)))),
+        )
+      : null,
+  );
+}
+
+function driftRuleLink(d) {
+  const r = ruleList().find((x) => x.drift === d.id);
+  if (!r) return null;
+  return el(
+    "a",
+    { class: "dh-drift as-btn", href: ruleUrl(r) },
+    icon("flask", "i sm"),
+    el("span", {}, el("strong", {}, "The pattern behind it: "), `${r.scope}. ${ruleEvidence(r)}`),
     icon("arrowRight", "i sm"),
   );
 }
@@ -2775,6 +3151,7 @@ function openPalette() {
   const pages = [
     { group: "Go to", icon: "activity", title: "Overview", sub: "Drifts, timeline and impact", run: () => go("#/") },
     { group: "Go to", icon: "table", title: "Worklist", sub: "Denied claims to work", run: () => go("#/worklist") },
+    { group: "Go to", icon: "flask", title: "Rules", sub: "Why each payer denies, and the fix", run: () => go("#/rules") },
     { group: "Go to", icon: "grid", title: "Payers", sub: "Learned fingerprints", run: () => go("#/payers") },
     { group: "Go to", icon: "database", title: "Data & method", sub: "Files and how detection works", run: () => go("#/data") },
     { group: "Actions", icon: document.documentElement.dataset.theme === "light" ? "moon" : "sun", title: "Toggle theme", sub: "Switch between light and dark", run: toggleTheme },
@@ -2783,6 +3160,7 @@ function openPalette() {
     ...drifts().map((d) => ({ group: "Drifts", icon: (SEV[d.severity] || SEV.low).icon, title: d.headline, sub: `${d.kind_label} · ${impactText(d)}`, run: () => go(`#/drift/${encodeURIComponent(d.id)}`), hay: `${d.headline} ${d.code} ${d.carc} ${d.kind_label} ${d.code_label}` })),
     ...state.report.payers.map((p) => ({ group: "Payers", icon: "building", title: p.name, sub: `${p.state} · ${fmtInt(p.lines)} lines · ${p.cadence}`, run: () => go(`#/payer/${encodeURIComponent(p.id)}`), hay: `${p.name} ${p.id}` })),
     ...pages.map((x) => ({ ...x, hay: `${x.title} ${x.sub}` })),
+    ...ruleList().map((x) => ({ group: "Rules", claim: true, icon: "flask", title: x.headline, sub: `${fmtPct(x.rate, 0)} denied · ${fmtMoney(x.monthly)}/mo · ${x.action}`, run: () => go(ruleUrl(x)), hay: `${x.headline} ${x.carc} ${x.conditions.map((c) => c.label).join(" ")} rule` })),
     ...(state.report.worklist ? worklistRows() : []).map((w) => ({ group: "Denied claims", claim: true, icon: "file", title: `${w.it.claim} · ${w.payer}`, sub: `${w.it.reason} ${codesText(w.it)} · ${fmtMoney(w.it.denied, { cents: true })} · ${w.outcome ? WL_OUTCOME[w.outcome.kind].label : (WL_STATUS[w.status] || WL_STATUS.open).label}`, run: () => go(`#/worklist/${encodeURIComponent(w.it.key)}`), hay: `${w.it.claim} ${w.it.icn || ""}` })),
   ];
   const draw = () => {
@@ -2832,18 +3210,20 @@ function render(opts = {}) {
   const route = parseRoute();
   overviewRefs = null;
   wlRefs = null;
+  rulesRefs = null;
   if (route.name !== "worklist" || !route.key) closeDrawer();
   app.textContent = "";
   app.appendChild(topbar(route));
   let page;
   if (route.name === "worklist") page = worklistPage(route);
+  else if (route.name === "rules") page = rulesPage(route);
   else if (route.name === "payers") page = payersPage();
   else if (route.name === "payer") page = payerPage(route.id);
   else if (route.name === "data") page = dataPage();
   else page = overview(route);
   app.appendChild(page);
   app.appendChild(footer());
-  const titles = { overview: "Overview", worklist: "Worklist", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
+  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
   document.title = `${titles[route.name] || "Overview"} · Payer Drift`;
   if (opts.keepScroll) window.scrollTo(0, y);
   else if (!route.drift) window.scrollTo(0, 0);
@@ -2855,6 +3235,10 @@ window.addEventListener("hashchange", () => {
   if (route.name === "worklist" && wlRefs && document.body.contains(wlRefs.page)) {
     if (route.key) openDenial(route.key);
     else closeDrawer();
+    return;
+  }
+  if (route.name === "rules" && route.id && rulesRefs && document.body.contains(rulesRefs.page)) {
+    focusRule(route.id);
     return;
   }
   if (route.name === "overview" && route.drift && overviewRefs && document.body.contains(overviewRefs.feed)) {
@@ -2889,7 +3273,7 @@ window.addEventListener("keydown", (e) => {
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "j" || e.key === "k")) { e.preventDefault(); stepDenial(e.key === "j" ? 1 : -1); return; }
   }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop, .modal-backdrop")) return;
-  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
   else if ((e.key === "j" || e.key === "k") && wlRefs && document.body.contains(wlRefs.page)) {
     const rows = [...wlRefs.tableHost.querySelectorAll("tbody tr")];
     const i = rows.indexOf(document.activeElement);

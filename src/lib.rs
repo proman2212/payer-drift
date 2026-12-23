@@ -9,6 +9,7 @@ pub mod era;
 pub mod ingest;
 pub mod model;
 pub mod report;
+pub mod rules;
 #[cfg(feature = "cli")]
 pub mod server;
 pub mod stats;

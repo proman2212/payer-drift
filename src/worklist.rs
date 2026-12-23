@@ -73,6 +73,9 @@ pub struct DenialItem {
     /// was denied again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub repeat: bool,
+    /// The payer rule this denial matches, from `rules`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -142,7 +145,7 @@ fn line_key<'a>(ds: &'a Dataset, l: &Line) -> LineKey<'a> {
     (l.payer, pcn, l.code, line_anchor(l))
 }
 
-pub fn build(ds: &Dataset, drifts: &[Drift]) -> Worklist {
+pub fn build(ds: &Dataset, drifts: &[Drift], rules: &crate::rules::RuleBook) -> Worklist {
     let as_of = ds.last_date();
     let ranges = ds.claim_ranges();
     let repeat = ds.readjudicated();
@@ -226,8 +229,24 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Worklist {
             outcome: None,
             drift: None,
             repeat: repeat[ci],
+            rule: None,
         });
         item_lines.push(denied_idx);
+    }
+
+    // The payer rule each denial matches, if any.
+    if !rules.rules.is_empty() {
+        let facts = crate::rules::facts_for(ds);
+        for (item, idx) in items.iter_mut().zip(&item_lines) {
+            'found: for (dl, &i) in item.lines.iter().zip(idx) {
+                for (reason, _) in &dl.reasons {
+                    if let Some(r) = rules.explain(&item.payer_id, reason, item.on, &facts[i]) {
+                        item.rule = Some(r.id.clone());
+                        break 'found;
+                    }
+                }
+            }
+        }
     }
 
     // Outcomes: the next decision on each denied line.
@@ -436,7 +455,7 @@ mod tests {
         let later = "CLP*A1*1*100*70**12*X3~SVC*HC:97110*100*70**1~DTM*472*20260105~CAS*CO*45*30~\
                      CLP*B2*4*80*0**12*X4~SVC*HC:73721*80*0**1~DTM*472*20260106~CAS*CO*16*80~";
         let ds = dataset(&[remit("20260120", denied), remit("20260301", later)]);
-        let wl = build(&ds, &[]);
+        let wl = build(&ds, &[], &crate::rules::RuleBook::default());
         assert_eq!(wl.items.len(), 3, "two denials and one repeat denial");
         let a1 = wl.items.iter().find(|i| i.claim == "A1").unwrap();
         assert_eq!(a1.category, "auth");
@@ -462,7 +481,7 @@ mod tests {
                       SVC*HC:97140*100*0**1~DTM*472*20260105~CAS*CO*97*100~LQ*HE*M15~\
                       CLP*D4*1*100*80**12*X6~SVC*HC:99213*100*80**1~DTM*472*20260105~CAS*CO*45*20~";
         let ds = dataset(&[remit("20260120", claims)]);
-        let wl = build(&ds, &[]);
+        let wl = build(&ds, &[], &crate::rules::RuleBook::default());
         assert_eq!(
             wl.items.len(),
             1,

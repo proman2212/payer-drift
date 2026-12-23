@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
     name = "payer-drift",
     version,
     about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
-    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -56,6 +56,14 @@ enum Cmd {
         #[command(flatten)]
         source: Source,
         /// Emit the full report as JSON instead.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the rules each payer denies by, with the fix for each.
+    Rules {
+        #[command(flatten)]
+        source: Source,
+        /// Emit the rules as JSON instead.
         #[arg(long)]
         json: bool,
     },
@@ -215,6 +223,69 @@ fn main() -> Result<()> {
                     rep.kpis.active,
                     fmt_money(rep.kpis.monthly_at_risk),
                     fmt_money(rep.kpis.ar_delayed)
+                );
+            }
+        }
+        Cmd::Rules { source, json } => {
+            let ds = load(&source)?;
+            let rep = report::build(&ds, &Config::default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep.rules)?);
+                return Ok(());
+            }
+            let p =
+                Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+            println!();
+            let book = &rep.rules;
+            if book.rules.is_empty() {
+                println!(
+                    "  {} no payer denies in a pattern strong enough to call a rule.\n",
+                    p.c("32", "●")
+                );
+            }
+            for r in &book.rules {
+                println!("  {} {}", p.c("36", "◆"), p.c("1", &r.headline));
+                let mut facts = format!(
+                    "{} of {} matching lines denied ({:.0}%), against {:.1}% of the payer's other lines",
+                    r.denied,
+                    r.matched,
+                    r.rate * 100.0,
+                    r.rest.rate * 100.0,
+                );
+                if let Some(o) = &r.others {
+                    facts.push_str(&format!("; {:.0}% at other payers", o.rate * 100.0));
+                }
+                println!("    {facts}.");
+                if let Some(f) = &r.fix {
+                    println!(
+                        "    {}: {:.0}% denied ({} of {}).",
+                        f.label,
+                        f.rate * 100.0,
+                        f.k,
+                        f.n
+                    );
+                }
+                println!("    {} {}", p.c("32", "Fix:"), r.action);
+                println!(
+                    "    {}\n",
+                    p.c(
+                        "2",
+                        &format!(
+                            "{} / month in payments  ·  last seen {}  ·  {} lines in the last 90 days",
+                            fmt_money(r.monthly),
+                            r.last_seen,
+                            r.recent.n
+                        )
+                    )
+                );
+            }
+            if book.denied_12m > 0.0 {
+                println!(
+                    "  {} rules explain {} of {} denied in the last 12 months ({:.0}%).\n",
+                    book.rules.len(),
+                    fmt_money(book.explained_12m),
+                    fmt_money(book.denied_12m),
+                    book.explained_12m / book.denied_12m * 100.0
                 );
             }
         }
