@@ -313,6 +313,15 @@ fn deductible_chance(dos: NaiveDate) -> f64 {
     }
 }
 
+/// A denied service line, kept so the practice can work it later.
+struct DeniedLine {
+    code: &'static str,
+    mods: Vec<&'static str>,
+    units: f64,
+    charge: f64,
+    denial: DenialPick,
+}
+
 /// A claim after adjudication, ready to be written.
 struct Adjudicated {
     draft: ClaimDraft,
@@ -321,6 +330,7 @@ struct Adjudicated {
     paid: f64,
     pr: f64,
     svc: Vec<String>,
+    denied: Vec<DeniedLine>,
 }
 
 pub fn generate(seed: u64) -> Vec<SynthFile> {
@@ -384,6 +394,8 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
         day += Duration::days(1);
     }
 
+    work_denials(seed, &specs, &mut book, last_remit);
+
     let mut files = Vec::new();
     let mut ctrl = 100_000u32;
     for ((pi, remit), claims) in book {
@@ -412,6 +424,7 @@ fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) 
     let mut copay_used = false;
 
     let mut svc = Vec::new();
+    let mut denied = Vec::new();
     let (mut charge_t, mut paid_t, mut pr_t) = (0.0, 0.0, 0.0);
     let mut denied_all = true;
     for (ln, line) in draft.lines.iter().enumerate() {
@@ -506,6 +519,13 @@ fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) 
         let dos = draft.dos.format("%Y%m%d");
         charge_t += charge;
         if let Some((g, reason, rarc)) = denial {
+            denied.push(DeniedLine {
+                code,
+                mods: line.mods.clone(),
+                units: line.units,
+                charge,
+                denial: (g, reason, rarc),
+            });
             let _ = write!(
                 s,
                 "SVC*HC:{code}{mods}*{}*0**{units}~\nDTM*472*{dos}~\nCAS*{g}*{reason}*{}~\nREF*6R*{}~\n",
@@ -572,6 +592,130 @@ fn adjudicate(r: &mut Rand, p: &PayerSpec, draft: ClaimDraft, remit: NaiveDate) 
         paid: paid_t,
         pr: pr_t,
         svc,
+        denied,
+    }
+}
+
+/// The practice works part of its denials: corrected claims and appeals that
+/// the payer decides again on a later remittance, paid or upheld. Recent
+/// denials are still pending. A separate random stream keeps the original
+/// claims, and so the planted changes, exactly as they were.
+fn work_denials(
+    seed: u64,
+    specs: &[PayerSpec],
+    book: &mut BTreeMap<(usize, NaiveDate), Vec<Adjudicated>>,
+    last_remit: NaiveDate,
+) {
+    let mut r = Rand(ChaCha8Rng::seed_from_u64(seed ^ 0x5EED_0FA9_9EA1));
+    let mut later = Vec::new();
+    for (&(pi, remit), claims) in book.iter() {
+        let p = &specs[pi];
+        for c in claims.iter().filter(|c| !c.denied.is_empty()) {
+            // (chance it is worked, chance the payer pays it, days to a decision)
+            let (work, win, lo, hi) = match c.denied[0].denial.1 {
+                "16" => (0.8, 0.92, 12, 35),
+                "97" | "236" => (0.5, 0.7, 18, 50),
+                "197" => (0.45, 0.55, 25, 70),
+                "151" | "50" => (0.45, 0.5, 30, 80),
+                "29" => (0.3, 0.25, 30, 70),
+                "119" => (0.12, 0.3, 30, 60),
+                // Duplicates were already paid; PR-204 is billed to the patient.
+                _ => (0.0, 0.0, 0, 0),
+            };
+            if !r.chance(work) {
+                continue;
+            }
+            let won = r.chance(win);
+            let when = next_remit(p, remit + Duration::days(r.range(lo, hi)));
+            let received = remit + Duration::days(r.range(3, 10));
+            if when > last_remit {
+                continue;
+            }
+            let mut svc = Vec::new();
+            let (mut charge_t, mut paid_t) = (0.0, 0.0);
+            let dos = c.draft.dos.format("%Y%m%d");
+            for (ln, d) in c.denied.iter().enumerate() {
+                charge_t += d.charge;
+                let mut mods = d.mods.clone();
+                if won && d.denial.1 == "97" && !mods.contains(&"59") {
+                    // Corrected with the distinct-service modifier.
+                    mods.push("59");
+                }
+                let mods = if mods.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", mods.join(":"))
+                };
+                let units = if d.units != 1.0 {
+                    amt(d.units)
+                } else {
+                    String::new()
+                };
+                let code = d.code;
+                let mut s = String::new();
+                if won {
+                    let allowed = ((fee(code).1 * p.fee * d.units * (1.0 + 0.01 * r.normal()))
+                        * 100.0)
+                        .round()
+                        / 100.0;
+                    let allowed = allowed.min(d.charge);
+                    paid_t += allowed;
+                    let co45 = ((d.charge - allowed) * 100.0).round() / 100.0;
+                    let _ = write!(
+                        s,
+                        "SVC*HC:{code}{mods}*{}*{}**{units}~\nDTM*472*{dos}~\n",
+                        amt(d.charge),
+                        amt(allowed)
+                    );
+                    if co45 > 0.0 {
+                        let _ = writeln!(s, "CAS*CO*45*{}~", amt(co45));
+                    }
+                    let _ = write!(s, "REF*6R*{}~\nAMT*B6*{}~\n", ln + 1, amt(allowed));
+                } else {
+                    let (g, reason, rarc) = d.denial;
+                    let _ = write!(
+                        s,
+                        "SVC*HC:{code}{mods}*{}*0**{units}~\nDTM*472*{dos}~\nCAS*{g}*{reason}*{}~\nREF*6R*{}~\n",
+                        amt(d.charge),
+                        amt(d.charge),
+                        ln + 1
+                    );
+                    if let Some(rc) = rarc {
+                        let _ = writeln!(s, "LQ*HE*{rc}~");
+                    }
+                }
+                svc.push(s);
+            }
+            let draft = ClaimDraft {
+                pcn: c.draft.pcn.clone(),
+                payer_claim_id: format!(
+                    "{}{}{:07}",
+                    &p.id[..2],
+                    when.format("%y%j"),
+                    r.range(0, 9_999_999)
+                ),
+                member: c.draft.member.clone(),
+                seq: c.draft.seq,
+                dos: c.draft.dos,
+                received,
+                lines: Vec::new(),
+            };
+            later.push((
+                (pi, when),
+                Adjudicated {
+                    draft,
+                    status: if won { 1 } else { 4 },
+                    charge: charge_t,
+                    paid: paid_t,
+                    pr: 0.0,
+                    svc,
+                    denied: Vec::new(),
+                },
+            ));
+        }
+    }
+    for (k, a) in later {
+        book.entry(k).or_default().push(a);
     }
 }
 

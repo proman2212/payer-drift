@@ -188,7 +188,18 @@ const store = {
       /* storage may be unavailable in sandboxed frames */
     }
   },
+  ok() {
+    try {
+      localStorage.setItem("pd.probe", "1");
+      localStorage.removeItem("pd.probe");
+      return true;
+    } catch {
+      return false;
+    }
+  },
 };
+
+const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null });
 
 const state = {
   report: null,
@@ -205,6 +216,8 @@ const state = {
   engine: "unknown",
   // static mode: the viewer's own files are loaded in the browser engine
   local: false,
+  // denial worklist filters and selection
+  wl: wlDefaults(),
 };
 
 const app = document.getElementById("app");
@@ -270,6 +283,7 @@ function parseRoute() {
   if (name === "payers") return { name: "payers" };
   if (name === "payer" && id) return { name: "payer", id };
   if (name === "data") return { name: "data" };
+  if (name === "worklist") return { name: "worklist", key: id };
   return { name: "overview" };
 }
 
@@ -283,6 +297,7 @@ function go(hash) {
 function topbar(route) {
   const r = state.report;
   const attention = drifts().filter((d) => isAttention(d) && !state.ack[d.id]).length;
+  const toWork = r.worklist ? worklistSummary().todo.length : 0;
   const link = (hash, label, active, extra) =>
     el("a", { href: hash, "aria-current": active ? "page" : null }, label, extra);
   const themeBtn = el(
@@ -308,6 +323,7 @@ function topbar(route) {
         "nav",
         { class: "nav", "aria-label": "Primary" },
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
+        link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
         link("#/payers", "Payers", route.name === "payers" || route.name === "payer"),
         link("#/data", el("span", {}, "Data", el("span", { class: "nav-long" }, " & method")), route.name === "data"),
       ),
@@ -853,6 +869,9 @@ function overview(route) {
     ),
   );
 
+  const strip = worklistStrip();
+  if (strip) page.appendChild(strip);
+
   // section header + filters
   const counts = {
     attention: drifts().filter((d) => isAttention(d) && !state.ack[d.id]).length,
@@ -1081,6 +1100,8 @@ function renderDetail(first) {
   }
   const what = el("div", { class: "panel" }, el("h5", {}, icon("checkCircle", "i sm"), "What to do"), el("ol", { class: "steps" }, ...d.playbook.map((s) => el("li", {}, el("span", {}, s)))));
   card.appendChild(el("div", { class: "cols" }, why, what));
+  const wlLink = driftWorklistLink(d);
+  if (wlLink) card.appendChild(wlLink);
 
   // evidence
   if (d.examples.length) {
@@ -1597,6 +1618,7 @@ const nextFrame = () => new Promise((res) => requestAnimationFrame(() => setTime
 
 function showLearned(report, read, failed) {
   state.report = report;
+  resetWorklist();
   state.view = "attention";
   state.payer = "all";
   state.q = "";
@@ -1751,6 +1773,7 @@ async function restoreDemo() {
     state.local = false;
     enginePromise?.then((e) => e.reset()).catch(() => {});
   }
+  resetWorklist();
   state.view = "attention";
   state.payer = "all";
   state.selected = null;
@@ -1796,17 +1819,962 @@ async function copyHeader() {
   }
 }
 
+/* ============================================================== worklist */
+
+// Statuses a person sets while working a denial, and outcomes the engine
+// reads from later remittances. Outcomes win: they are what the payer did.
+const WL_STATUS = {
+  open: { label: "Open", icon: "info", cls: "st-open" },
+  working: { label: "In progress", icon: "activity", cls: "st-work" },
+  appealed: { label: "Appealed", icon: "clock", cls: "st-wait" },
+  won: { label: "Won", icon: "checkCircle", cls: "st-good" },
+  lost: { label: "Upheld", icon: "ban", cls: "st-bad" },
+  written_off: { label: "Written off", icon: "x", cls: "st-off" },
+  patient: { label: "Billed to patient", icon: "file", cls: "st-off" },
+};
+const WL_OUTCOME = {
+  recovered: { label: "Paid later", icon: "checkCircle", cls: "st-good" },
+  partial: { label: "Partly paid", icon: "checkCircle", cls: "st-good" },
+  denied_again: { label: "Denied again", icon: "ban", cls: "st-bad" },
+  original_paid: { label: "Original was paid", icon: "check", cls: "st-off" },
+};
+const WL_CLOSED = new Set(["won", "lost", "written_off", "patient"]);
+const WL_PRIORITY = {
+  urgent: { label: "Urgent", icon: "octagon", cls: "critical", rank: 0 },
+  high: { label: "High", icon: "triangle", cls: "high", rank: 1 },
+  normal: { label: "Normal", icon: "info", cls: "low", rank: 2 },
+  low: { label: "Low", icon: "down", cls: "plain", rank: 3 },
+};
+const WL_VIEWS = [
+  ["todo", "To work"],
+  ["soon", "Due in 14 days"],
+  ["waiting", "Waiting on payer"],
+  ["late", "Past deadline"],
+  ["resolved", "Resolved"],
+  ["all", "All"],
+];
+const WL_SORTS = {
+  priority: "Priority",
+  amount: "Denied amount",
+  deadline: "Deadline",
+  newest: "Newest denial",
+  oldest: "Oldest denial",
+};
+
+// Where the work is kept: the local server's file when it has one, else
+// this browser. Both hold the same shape.
+const work = {
+  backend: "browser",
+  savedTo: null,
+  rev: 0,
+  data: null,
+  empty() {
+    return { version: 1, items: {}, settings: { appeal_days: 90, payer_days: {} } };
+  },
+  normalize(d) {
+    const out = this.empty();
+    if (d && typeof d === "object") {
+      if (d.items && typeof d.items === "object") out.items = d.items;
+      if (d.settings) {
+        out.settings.appeal_days = Number(d.settings.appeal_days) || 90;
+        out.settings.payer_days = d.settings.payer_days && typeof d.settings.payer_days === "object" ? d.settings.payer_days : {};
+      }
+    }
+    return out;
+  },
+  storageKey() {
+    return `pd.worklist.${state.report.meta.synthetic ? "demo" : "data"}`;
+  },
+  async load() {
+    this.data = this.empty();
+    this.backend = "browser";
+    this.savedTo = null;
+    if (state.mode === "server") {
+      try {
+        const res = await fetch("api/worklist", { cache: "no-store" });
+        const j = await res.json();
+        if (j.enabled) {
+          this.backend = "server";
+          this.savedTo = j.saved_to;
+          this.data = this.normalize(j.state);
+        }
+      } catch {
+        /* fall back to the browser */
+      }
+    }
+    if (this.backend === "browser") this.data = this.normalize(store.get(this.storageKey(), null));
+    this.rev++;
+  },
+  where() {
+    return this.backend === "server" ? `Saved to ${this.savedTo} on this computer` : store.ok() ? "Saved in this browser" : "This browser can’t save; changes last until you close the page";
+  },
+  async put(items, settings) {
+    const prev = JSON.stringify(this.data);
+    for (const [k, v] of Object.entries(items)) {
+      const blank = !v || ((!v.status || v.status === "open") && !v.assignee && !(v.notes && v.notes.length));
+      if (blank) delete this.data.items[k];
+      else this.data.items[k] = v;
+    }
+    if (settings) this.data.settings = settings;
+    this.rev++;
+    if (this.backend === "server") {
+      try {
+        const res = await fetch("api/worklist", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(settings ? { items, settings } : { items }) });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(j.error || `the server answered ${res.status}`);
+        if (j.enabled) this.data = this.normalize(j.state);
+      } catch (e) {
+        this.data = JSON.parse(prev);
+        this.rev++;
+        toast(`Not saved: ${e.message}`);
+        return false;
+      }
+    } else {
+      store.set(this.storageKey(), this.data);
+    }
+    return true;
+  },
+};
+
+const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+const appealDays = (payerId) => Number(work.data.settings.payer_days[payerId]) || work.data.settings.appeal_days;
+
+function wlAsOf() {
+  const m = state.report.meta;
+  // The demo is counted from the end of its data so it reads the same any day.
+  if (m.synthetic && m.last_date) return toMs(m.last_date);
+  const n = new Date();
+  return Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
+}
+
+function wlCategory(id) {
+  const cats = state.report.worklist?.categories || [];
+  return cats.find((c) => c.id === id) || cats[cats.length - 1] || { id, label: id, team: "Billing", action: "", detail: "", base: 0.3, kind: "review" };
+}
+
+let wlCache = null;
+
+// A new report (an upload, or back to the demo) brings its own saved work.
+function resetWorklist() {
+  closeDrawer();
+  state.wl = wlDefaults();
+  wlCache = null;
+  work.load().then(() => {
+    wlCache = null;
+    if (state.mode === "server") render({ keepScroll: true });
+  });
+}
+
+function worklistRows() {
+  const wl = state.report.worklist;
+  if (!wl) return [];
+  const sig = `${state.report.meta.generated_at}|${state.report.meta.lines}|${work.rev}`;
+  if (wlCache && wlCache.sig === sig) return wlCache.rows;
+  const asOf = wlAsOf();
+  const names = new Map(state.report.payers.map((p) => [p.id, p.name]));
+  const rows = wl.items.map((it) => {
+    const rec = work.data.items[it.key] || null;
+    const status = rec?.status || "open";
+    const outcome = it.outcome || null;
+    const deadline = toMs(it.on) + appealDays(it.payer_id) * DAY;
+    const left = Math.round((deadline - asOf) / DAY);
+    const closed = !!outcome || WL_CLOSED.has(status);
+    const bucket = closed ? "resolved" : status === "appealed" ? "waiting" : left < 0 ? "late" : "todo";
+    const cat = wlCategory(it.category);
+    const payer = names.get(it.payer_id) || it.payer_id;
+    const codes = it.lines.map((l) => l.code);
+    const hay = [it.claim, it.icn, payer, it.payer_id, ...codes, ...it.lines.flatMap((l) => (l.reasons || []).map((x) => x[0])), ...(it.also || []).map((a) => a[0]), cat.label, cat.team, rec?.assignee || "", ...(rec?.notes || []).map((n) => n.text)].join(" ").toLowerCase();
+    return { it, rec, status, outcome, deadline, left, bucket, cat, payer, hay, expected: bucket === "resolved" ? 0 : it.denied * it.likely };
+  });
+  const urgency = (r) => (r.left <= 14 ? 2 : r.left <= 30 ? 1.4 : 1);
+  const scores = rows.filter((r) => r.bucket === "todo").map((r) => r.expected * urgency(r)).sort((a, b) => a - b);
+  const p75 = scores.length ? scores[Math.floor(scores.length * 0.75)] : 0;
+  for (const r of rows) {
+    r.score = r.expected * urgency(r);
+    if (r.bucket !== "todo") r.priority = null;
+    else if (r.left <= 14 && r.expected >= 15) r.priority = "urgent";
+    else if (r.score >= p75 && r.expected >= 10) r.priority = "high";
+    else if (r.expected < 10 || r.it.likely < 0.12) r.priority = "low";
+    else r.priority = "normal";
+  }
+  wlCache = { sig, rows };
+  return rows;
+}
+
+function wlInView(r, view) {
+  if (view === "all") return true;
+  if (view === "soon") return r.bucket === "todo" && r.left <= 14;
+  return r.bucket === view;
+}
+
+function wlFiltered(rows, except) {
+  const f = state.wl;
+  const q = f.q.trim().toLowerCase();
+  return rows.filter((r) => {
+    if (except !== "view" && !wlInView(r, f.view)) return false;
+    if (except !== "cat" && f.cat !== "all" && r.it.category !== f.cat) return false;
+    if (f.payer !== "all" && r.it.payer_id !== f.payer) return false;
+    if (f.team !== "all" && r.cat.team !== f.team) return false;
+    if (f.who === "_none" && r.rec?.assignee) return false;
+    if (f.who !== "all" && f.who !== "_none" && (r.rec?.assignee || "") !== f.who) return false;
+    if (f.drift && r.it.drift !== f.drift) return false;
+    if (q && !q.split(/\s+/).every((t) => r.hay.includes(t))) return false;
+    return true;
+  });
+}
+
+function wlSorted(list) {
+  const by = {
+    priority: (a, b) => (WL_PRIORITY[a.priority]?.rank ?? 9) - (WL_PRIORITY[b.priority]?.rank ?? 9) || b.score - a.score || (a.priority ? a.deadline - b.deadline : (b.outcome?.on || b.it.on).localeCompare(a.outcome?.on || a.it.on)),
+    amount: (a, b) => b.it.denied - a.it.denied,
+    deadline: (a, b) => a.deadline - b.deadline || b.it.denied - a.it.denied,
+    newest: (a, b) => b.it.on.localeCompare(a.it.on) || b.it.denied - a.it.denied,
+    oldest: (a, b) => a.it.on.localeCompare(b.it.on) || b.it.denied - a.it.denied,
+  };
+  return list.slice().sort(by[state.wl.sort] || by.priority);
+}
+
+const wholeClaim = (it) => it.paid <= 0.005 && !(it.also && it.also.length);
+const sumOf = (xs, f) => xs.reduce((s, x) => s + f(x), 0);
+const plural = (n, one, many = `${one}s`) => `${fmtInt(n)} ${n === 1 ? one : many}`;
+const codesText = (it) => {
+  const c = [...new Set(it.lines.map((l) => l.code))];
+  return c.length > 2 ? `${c.slice(0, 2).join(", ")} +${c.length - 2}` : c.join(", ");
+};
+
+function leftText(left) {
+  if (left < 0) return "Past deadline";
+  if (left === 0) return "Due today";
+  return left === 1 ? "1 day left" : `${fmtInt(left)} days left`;
+}
+
+function statusPill(r) {
+  const s = r.outcome ? WL_OUTCOME[r.outcome.kind] : WL_STATUS[r.status] || WL_STATUS.open;
+  return el("span", { class: `pill ${s.cls}` }, icon(s.icon, "i xs"), s.label);
+}
+
+function priorityBadge(p) {
+  const x = WL_PRIORITY[p];
+  return el("span", { class: `badge ${x.cls}` }, icon(x.icon), x.label);
+}
+
+function worklistSummary() {
+  const rows = worklistRows();
+  const todo = rows.filter((r) => r.bucket === "todo");
+  return { rows, todo, soon: todo.filter((r) => r.left <= 14) };
+}
+
+let wlRefs = null;
+
+function worklistPage(route) {
+  const r = state.report;
+  const page = el("main", { class: "page", id: "main" });
+  if (!r.worklist) {
+    page.appendChild(el("div", { class: "card empty-state" }, el("h2", {}, "No worklist in this report"), el("p", {}, "This report was made by an older version of Payer Drift.")));
+    return page;
+  }
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("table", "i sm"), "Denial worklist"),
+        el("h1", {}, "Denials ", el("em", {}, "to work"), "."),
+        el("p", {}, "Every denied or partly denied claim: why, who usually fixes it, what it is worth and when the appeal window closes. When a later remittance pays or denies it again, the outcome is filled in for you."),
+        el("p", { class: "source-line" }, icon(work.backend === "server" ? "database" : "lock", "i sm"), work.where(), r.meta.synthetic ? ` · demo deadlines are counted from ${fmtDate(r.meta.last_date, "long")}, the end of its data` : ""),
+      ),
+      el(
+        "div",
+        { class: "btn-row" },
+        el("button", { class: "btn", type: "button", onclick: exportWorklist }, icon("download", "i sm"), "Export CSV"),
+        el("button", { class: "btn", type: "button", onclick: openWlSettings }, icon("clock", "i sm"), "Appeal windows"),
+      ),
+    ),
+  );
+  const kpiHost = el("div", {});
+  const causesHost = el("section", { class: "card wl-causes", "aria-label": "Denials by cause" });
+  const toolbar = el("div", { class: "toolbar wl-toolbar", role: "group", "aria-label": "Worklist filters" });
+  const tableHost = el("section", { class: "card wl-card", "aria-label": "Denied claims" });
+  const bulk = el("div", { class: "wl-bulk", role: "region", "aria-label": "Bulk actions" });
+  page.append(kpiHost, causesHost, toolbar, tableHost, bulk);
+  wlRefs = { page, kpiHost, causesHost, toolbar, tableHost, bulk, list: [] };
+  buildWlToolbar();
+  refreshWorklist(false, true);
+  if (route.key) requestAnimationFrame(() => openDenial(route.key));
+  return page;
+}
+
+function buildWlToolbar() {
+  const host = wlRefs.toolbar;
+  host.textContent = "";
+  const f = state.wl;
+  const rows = worklistRows();
+  const opt = (v, label, cur) => el("option", { value: v, selected: cur === v ? "selected" : null }, label);
+  const sel = (label, key, options) => el("select", { class: "select", "aria-label": label, onchange: (e) => { state.wl[key] = e.target.value; state.wl.shown = 50; refreshWorklist(); } }, ...options);
+  const payers = state.report.payers.filter((p) => rows.some((r) => r.it.payer_id === p.id));
+  const teams = [...new Set(state.report.worklist.categories.map((c) => c.team))];
+  const people = [...new Set(Object.values(work.data.items).map((x) => x.assignee).filter(Boolean))].sort();
+  const search = el("input", { class: "search-input", type: "search", placeholder: "Claim #, code, reason, note…", "aria-label": "Search denials", value: f.q, oninput: (e) => { state.wl.q = e.target.value; state.wl.shown = 50; refreshWorklist(true); } });
+  host.append(
+    el("div", { class: "seg wl-seg" }, ...WL_VIEWS.map(([k, label]) => el("button", { type: "button", "data-view": k, "aria-pressed": f.view === k ? "true" : "false", onclick: () => { state.wl.view = k; state.wl.shown = 50; refreshWorklist(); } }, label, el("span", { class: "n" }, "0")))),
+    el("div", { class: "break", "aria-hidden": "true" }),
+    sel("Filter by payer", "payer", [opt("all", "All payers", f.payer), ...payers.map((p) => opt(p.id, p.name, f.payer))]),
+    sel("Filter by cause", "cat", [opt("all", "All causes", f.cat), ...state.report.worklist.categories.filter((c) => rows.some((r) => r.it.category === c.id)).map((c) => opt(c.id, c.label, f.cat))]),
+    sel("Filter by team", "team", [opt("all", "All teams", f.team), ...teams.map((t) => opt(t, t, f.team))]),
+    sel("Filter by assignee", "who", [opt("all", "Anyone", f.who), opt("_none", "Unassigned", f.who), ...people.map((p) => opt(p, p, f.who))]),
+    sel("Sort", "sort", Object.entries(WL_SORTS).map(([k, label]) => opt(k, `Sort: ${label}`, f.sort))),
+    el("div", { class: "search-wrap" }, icon("search", "i sm"), search),
+  );
+  wlRefs.search = search;
+}
+
+function refreshWorklist(typing, initial) {
+  if (!wlRefs || (!initial && !document.body.contains(wlRefs.page))) return;
+  const rows = worklistRows();
+  renderWlKpis(rows);
+  const base = wlFiltered(rows, "view");
+  for (const b of wlRefs.toolbar.querySelectorAll(".wl-seg button")) {
+    const v = b.dataset.view;
+    b.setAttribute("aria-pressed", state.wl.view === v ? "true" : "false");
+    b.querySelector(".n").textContent = fmtInt(base.filter((r) => wlInView(r, v)).length);
+  }
+  for (const s of wlRefs.toolbar.querySelectorAll("select")) {
+    const key = { "Filter by payer": "payer", "Filter by cause": "cat", "Filter by team": "team", "Filter by assignee": "who", Sort: "sort" }[s.getAttribute("aria-label")];
+    if (key && s.value !== state.wl[key]) s.value = state.wl[key];
+  }
+  renderCauses();
+  renderWlTable();
+  renderBulk();
+  if (!typing && wlRefs.search && wlRefs.search.value !== state.wl.q) wlRefs.search.value = state.wl.q;
+}
+
+function renderWlKpis(rows) {
+  const todo = rows.filter((r) => r.bucket === "todo");
+  const soon = todo.filter((r) => r.left <= 14);
+  const rec = rows.filter((r) => r.outcome && (r.outcome.kind === "recovered" || r.outcome.kind === "partial"));
+  const again = rows.filter((r) => r.outcome?.kind === "denied_again");
+  const decided = rec.length + again.length;
+  const tile = (label, ic, value, small, sub) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
+  wlRefs.kpiHost.textContent = "";
+  wlRefs.kpiHost.appendChild(
+    el(
+      "section",
+      { class: "kpis", "aria-label": "Worklist figures" },
+      tile("To work", "table", fmtInt(todo.length), todo.length === 1 ? "claim" : "claims", `${fmtMoney(sumOf(todo, (r) => r.it.denied))} denied · ${fmtInt(soon.length)} due in 14 days`),
+      tile("Expected recovery", "dollar", fmtMoney(sumOf(todo, (r) => r.expected)), null, "If worked, at the estimated recovery rates"),
+      tile("Recovered", "checkCircle", fmtMoney(sumOf(rec, (r) => r.outcome.amount)), null, `${plural(rec.length, "claim")} paid on a later remittance`),
+      tile("Paid when decided again", "up", decided ? fmtPct(rec.length / decided, 0) : "—", null, decided ? `${fmtInt(rec.length)} of ${plural(decided, "resubmission or appeal", "resubmissions and appeals")}` : "No resubmissions decided yet"),
+    ),
+  );
+}
+
+function renderCauses() {
+  const host = wlRefs.causesHost;
+  host.textContent = "";
+  const list = wlFiltered(worklistRows(), "cat");
+  const by = new Map();
+  for (const r of list) {
+    const e = by.get(r.it.category) || { n: 0, amt: 0 };
+    e.n++;
+    e.amt += r.it.denied;
+    by.set(r.it.category, e);
+  }
+  const cats = state.report.worklist.categories.filter((c) => by.has(c.id)).sort((a, b) => by.get(b.id).amt - by.get(a.id).amt);
+  const max = Math.max(1, ...cats.map((c) => by.get(c.id).amt));
+  const viewLabel = (WL_VIEWS.find((v) => v[0] === state.wl.view) || WL_VIEWS[0])[1];
+  host.appendChild(
+    el(
+      "div",
+      { class: "card-head" },
+      el("div", {}, el("h3", { class: "card-title" }, "Where these denials come from"), el("p", { class: "card-sub" }, `${viewLabel}, by denied amount. Select a cause to filter the list.`)),
+      state.wl.cat !== "all" ? el("button", { class: "btn ghost", type: "button", onclick: () => { state.wl.cat = "all"; refreshWorklist(); } }, icon("x", "i sm"), "All causes") : null,
+    ),
+  );
+  if (!cats.length) {
+    host.appendChild(el("p", { class: "wl-none" }, "Nothing here with these filters."));
+    return;
+  }
+  host.appendChild(
+    el(
+      "div",
+      { class: "causes" },
+      ...cats.map((c) => {
+        const e = by.get(c.id);
+        const on = state.wl.cat === c.id;
+        return el(
+          "button",
+          { type: "button", class: "cause", "aria-pressed": on ? "true" : "false", title: c.action, onclick: () => { state.wl.cat = on ? "all" : c.id; state.wl.shown = 50; refreshWorklist(); } },
+          el("span", { class: "c-name" }, el("b", {}, c.label), el("span", {}, c.team)),
+          el("span", { class: "c-bar" }, el("i", { style: { width: `${Math.max(1.5, (e.amt / max) * 100)}%` } })),
+          el("span", { class: "c-amt" }, fmtMoney(e.amt)),
+          el("span", { class: "c-n" }, plural(e.n, "claim")),
+        );
+      }),
+    ),
+  );
+}
+
+function renderWlTable() {
+  const host = wlRefs.tableHost;
+  host.textContent = "";
+  const list = wlSorted(wlFiltered(worklistRows()));
+  wlRefs.list = list;
+  const drift = state.wl.drift ? driftById(state.wl.drift) : null;
+  host.appendChild(
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("h3", { class: "card-title" }, plural(list.length, "denied claim")),
+        el("p", { class: "card-sub" }, `${fmtMoney(sumOf(list, (r) => r.it.denied), { cents: false })} denied`, sumOf(list, (r) => r.expected) > 0 ? ` · ${fmtMoney(sumOf(list, (r) => r.expected))} expected recovery` : ""),
+      ),
+      drift ? el("button", { class: "chip-filter", type: "button", onclick: () => { state.wl.drift = null; refreshWorklist(); }, title: "Show all drifts" }, icon("activity", "i xs"), el("span", {}, `From: ${drift.headline}`), icon("x", "i xs")) : null,
+    ),
+  );
+  if (!list.length) {
+    const rows = worklistRows();
+    const late = rows.filter((r) => r.bucket === "late").length;
+    const msg =
+      state.wl.view === "todo" && late && !rows.some((r) => r.bucket === "todo")
+        ? `All ${plural(late, "open denial")} are past the appeal deadline of ${work.data.settings.appeal_days} days. If your payers allow longer, change the appeal windows.`
+        : rows.length
+          ? "No denials match these filters."
+          : "No denials in these files. Every claim was paid as billed, or only routine adjustments were taken.";
+    host.appendChild(el("div", { class: "wl-empty" }, icon("checkCircle"), el("p", {}, msg)));
+    return;
+  }
+  const allSel = list.every((r) => state.wl.sel.has(r.it.key));
+  const head = el(
+    "thead",
+    {},
+    el(
+      "tr",
+      {},
+      el("th", { class: "cb" }, el("input", { type: "checkbox", "aria-label": `Select all ${fmtInt(list.length)} in this view`, checked: allSel ? "" : null, onchange: (e) => { for (const r of list) e.target.checked ? state.wl.sel.add(r.it.key) : state.wl.sel.delete(r.it.key); renderWlTable(); renderBulk(); } })),
+      el("th", {}, "Priority"),
+      el("th", {}, "Claim"),
+      el("th", {}, "Denied for"),
+      el("th", { class: "num" }, "Amount"),
+      el("th", {}, "Deadline"),
+      el("th", {}, "Status"),
+    ),
+  );
+  const body = el("tbody", {}, ...list.slice(0, state.wl.shown).map(wlRow));
+  host.appendChild(el("div", { class: "table-x" }, el("table", { class: "data-table wl-table" }, head, body)));
+  if (list.length > state.wl.shown) {
+    host.appendChild(el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { state.wl.shown += 100; renderWlTable(); } }, `Show ${fmtInt(Math.min(100, list.length - state.wl.shown))} more of ${fmtInt(list.length - state.wl.shown)}`)));
+  }
+}
+
+function wlRow(r) {
+  const it = r.it;
+  const sel = state.wl.sel.has(it.key);
+  const open = () => go(`#/worklist/${encodeURIComponent(it.key)}`);
+  const amountSub = r.outcome && r.outcome.amount > 0 ? `Paid ${fmtMoney(r.outcome.amount, { cents: true })}` : r.bucket === "resolved" ? (wholeClaim(it) ? "Whole claim" : `of ${fmtMoney(it.billed)}`) : `≈ ${fmtMoney(r.expected)} likely`;
+  const deadline =
+    r.bucket === "resolved"
+      ? el("div", { class: "faint" }, r.outcome ? fmtDate(r.outcome.on, "md") : "—")
+      : el("div", { class: r.left < 0 ? "late" : r.left <= 14 ? "soon" : null }, el("div", { class: "when" }, r.left < 0 ? icon("alert", "i xs") : r.left <= 14 ? icon("clock", "i xs") : null, leftText(r.left)), el("div", { class: "sub" }, fmtDate(isoDay(r.deadline))));
+  return el(
+    "tr",
+    { tabindex: 0, "data-key": it.key, class: [sel ? "is-sel" : "", state.wl.open === it.key ? "is-open" : ""].join(" ").trim() || null, onclick: open, onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); open(); } else if (e.key === "x" || e.key === " ") { e.preventDefault(); toggleSel(it.key); } } },
+    el("td", { class: "cb", onclick: (e) => e.stopPropagation() }, el("input", { type: "checkbox", tabindex: -1, "aria-label": `Select claim ${it.claim}`, checked: sel ? "" : null, onchange: () => toggleSel(it.key) })),
+    el("td", { class: "pri" }, r.priority ? priorityBadge(r.priority) : el("span", { class: "faint" }, "—")),
+    el("td", {}, el("div", { class: "mono strong" }, it.claim), el("div", { class: "sub" }, r.payer, it.dos ? ` · seen ${fmtDate(it.dos, "md")}` : "")),
+    el("td", { class: "wrap" }, el("div", {}, el("span", { class: "token" }, it.reason), " ", el("span", { class: "mono" }, codesText(it)), it.repeat ? el("span", { class: "again", title: "Denied again after a resubmission or appeal" }, "again") : null), el("div", { class: "sub" }, r.cat.label, " · ", r.cat.team)),
+    el("td", { class: "num" }, el("div", { class: "strong" }, fmtMoney(it.denied, { cents: true })), el("div", { class: "sub" }, amountSub)),
+    el("td", {}, deadline),
+    el("td", {}, statusPill(r), r.rec?.assignee ? el("div", { class: "sub" }, r.rec.assignee) : null),
+  );
+}
+
+function toggleSel(key, on) {
+  const s = state.wl.sel;
+  if (on ?? !s.has(key)) s.add(key);
+  else s.delete(key);
+  const tr = wlRefs?.tableHost.querySelector(`tr[data-key="${CSS.escape(key)}"]`);
+  if (tr) {
+    tr.classList.toggle("is-sel", s.has(key));
+    const cb = tr.querySelector("input[type=checkbox]");
+    if (cb) cb.checked = s.has(key);
+  }
+  renderBulk();
+}
+
+function renderBulk() {
+  const host = wlRefs.bulk;
+  host.textContent = "";
+  const n = state.wl.sel.size;
+  host.classList.toggle("on", n > 0);
+  if (!n) return;
+  const who = el("input", { class: "search-input", type: "text", placeholder: "Assign to…", "aria-label": "Assign selected to", list: "wl-people", maxlength: 80 });
+  const status = el(
+    "select",
+    { class: "select", "aria-label": "Set status of selected", onchange: (e) => { if (e.target.value) bulkApply({ status: e.target.value }); } },
+    el("option", { value: "" }, "Set status…"),
+    ...Object.entries(WL_STATUS).map(([k, s]) => el("option", { value: k }, s.label)),
+  );
+  host.append(
+    el("span", { class: "b-count" }, `${fmtInt(n)} selected`),
+    status,
+    el("form", { class: "b-assign", onsubmit: (e) => { e.preventDefault(); bulkApply({ assignee: who.value.trim() }); } }, who, el("button", { class: "btn", type: "submit" }, "Assign")),
+    peopleList(),
+    el("button", { class: "btn ghost", type: "button", onclick: () => { state.wl.sel.clear(); renderWlTable(); renderBulk(); } }, "Clear"),
+  );
+}
+
+function peopleList() {
+  const people = [...new Set(Object.values(work.data.items).map((x) => x.assignee).filter(Boolean))].sort();
+  return el("datalist", { id: "wl-people" }, ...people.map((p) => el("option", { value: p })));
+}
+
+async function bulkApply(patch) {
+  const keys = [...state.wl.sel];
+  const now = new Date().toISOString();
+  const changes = {};
+  for (const k of keys) changes[k] = { ...(work.data.items[k] || {}), ...patch, updated: now };
+  if (await work.put(changes)) toast(`Updated ${plural(keys.length, "denial")}`);
+  state.wl.sel.clear();
+  buildWlToolbar();
+  refreshWorklist();
+}
+
+/* ------------------------------------------------------- denial drawer */
+
+function openDenial(key) {
+  const r = worklistRows().find((x) => x.it.key === key);
+  if (!r) {
+    toast("That denial isn’t in the data loaded now");
+    return;
+  }
+  const existing = document.querySelector(".drawer");
+  const prevFocus = existing ? null : document.activeElement;
+  state.wl.open = key;
+  let panel = existing;
+  if (!panel) {
+    const backdrop = el("div", { class: "drawer-backdrop", onclick: closeDenial });
+    panel = el("aside", { class: "drawer", role: "dialog", "aria-modal": "true" });
+    panel._prevFocus = prevFocus;
+    document.body.append(backdrop, panel);
+    document.body.classList.add("drawer-open");
+  }
+  panel.setAttribute("aria-label", `Denied claim ${r.it.claim}`);
+  fillDrawer(panel, r);
+  panel.scrollTop = 0;
+  panel.querySelector(".drawer-close")?.focus({ preventScroll: true });
+  if (wlRefs) {
+    for (const tr of wlRefs.tableHost.querySelectorAll("tr.is-open")) tr.classList.remove("is-open");
+    wlRefs.tableHost.querySelector(`tr[data-key="${CSS.escape(key)}"]`)?.classList.add("is-open");
+  }
+}
+
+function closeDrawer() {
+  const panel = document.querySelector(".drawer");
+  if (!panel) return;
+  const prev = panel._prevFocus;
+  document.querySelector(".drawer-backdrop")?.remove();
+  panel.remove();
+  document.body.classList.remove("drawer-open");
+  state.wl.open = null;
+  for (const tr of document.querySelectorAll(".wl-table tr.is-open")) tr.classList.remove("is-open");
+  prev?.focus?.({ preventScroll: true });
+}
+
+function closeDenial() {
+  if (parseRoute().key) go("#/worklist");
+  else closeDrawer();
+}
+
+function stepDenial(delta) {
+  const list = wlRefs?.list || [];
+  const i = list.findIndex((r) => r.it.key === state.wl.open);
+  const next = list[i + delta];
+  if (next) go(`#/worklist/${encodeURIComponent(next.it.key)}`);
+}
+
+function recoveryText(r) {
+  const it = r.it;
+  const h = (state.report.worklist.history || []).find((x) => x.payer_id === it.payer_id && x.category === it.category);
+  const parts = [];
+  if (h && h.denied) parts.push(`${r.payer} paid ${fmtInt(h.recovered)} of ${plural(h.denied, `earlier ${r.cat.label.toLowerCase()} denial`)} after they were worked (${fmtPct(h.recovered / h.denied, 0)}).`);
+  else parts.push(`No settled ${r.cat.label.toLowerCase()} denials from ${r.payer} yet to learn from.`);
+  parts.push(`The default for this cause is ${fmtPct(r.cat.base, 0)}; the estimate blends the two.`);
+  if (it.repeat) parts.push("It was already denied once after a resubmission or appeal, which lowers the odds.");
+  return parts.join(" ");
+}
+
+function fillDrawer(panel, r) {
+  const it = r.it;
+  const wl = state.report.worklist;
+  panel.textContent = "";
+  const list = wlRefs?.list || [];
+  const idx = list.findIndex((x) => x.it.key === it.key);
+  const reasonLabel = (k) => wl.reasons[k]?.label || "Adjustment reason";
+  panel.appendChild(
+    el(
+      "div",
+      { class: "drawer-head" },
+      el("div", { class: "dh-badges" }, r.priority ? priorityBadge(r.priority) : null, statusPill(r), el("span", { class: "badge plain" }, r.cat.label)),
+      el(
+        "div",
+        { class: "dh-nav" },
+        el("button", { class: "icon-btn", type: "button", "aria-label": "Previous denial", title: "Previous (k)", disabled: idx <= 0 ? "" : null, onclick: () => stepDenial(-1) }, icon("left")),
+        el("button", { class: "icon-btn", type: "button", "aria-label": "Next denial", title: "Next (j)", disabled: idx < 0 || idx >= list.length - 1 ? "" : null, onclick: () => stepDenial(1) }, icon("right")),
+        el("button", { class: "icon-btn drawer-close", type: "button", "aria-label": "Close", title: "Close (Esc)", onclick: closeDenial }, icon("x")),
+      ),
+    ),
+  );
+  panel.appendChild(
+    el(
+      "div",
+      { class: "dh-title" },
+      el("h2", { class: "mono" }, it.claim),
+      el("p", {}, el("a", { href: `#/payer/${encodeURIComponent(it.payer_id)}` }, r.payer), it.icn ? ` · payer claim ${it.icn}` : "", it.dos ? ` · seen ${fmtDate(it.dos)}` : "", ` · denied on the ${fmtDate(it.on)} remittance`),
+    ),
+  );
+
+  const money = el(
+    "div",
+    { class: "dh-money" },
+    el("div", {}, el("div", { class: "dm-value" }, fmtMoney(it.denied, { cents: true })), el("div", { class: "dm-sub" }, wholeClaim(it) ? "denied, the whole claim" : `denied of ${fmtMoney(it.billed, { cents: true })} billed · ${fmtMoney(it.paid, { cents: true })} paid`)),
+    r.outcome && r.outcome.amount > 0
+      ? el("div", {}, el("div", { class: "dm-value" }, fmtMoney(r.outcome.amount, { cents: true })), el("div", { class: "dm-sub" }, `paid later, on ${fmtDate(r.outcome.on)}`))
+      : null,
+    r.bucket === "resolved"
+      ? null
+      : el("div", {}, el("div", { class: "dm-value" }, fmtPct(it.likely, 0)), el("div", { class: "dm-sub" }, "likely to be recovered", el("br"), `about ${fmtMoney(r.expected)}`)),
+    r.bucket === "resolved"
+      ? null
+      : el("div", { class: r.left < 0 ? "late" : r.left <= 14 ? "soon" : null }, el("div", { class: "dm-value" }, r.left < 0 ? icon("alert", "i sm") : r.left <= 14 ? icon("clock", "i sm") : null, r.left < 0 ? "Past" : fmtInt(r.left)), el("div", { class: "dm-sub" }, r.left < 0 ? `appeal deadline was ${fmtDate(isoDay(r.deadline))}` : `${r.left === 1 ? "day" : "days"} to appeal, by ${fmtDate(isoDay(r.deadline))}`)),
+  );
+  panel.appendChild(money);
+
+  const o = r.outcome;
+  if (o) {
+    const next = o.next ? wl.items.find((x) => x.key === o.next) : null;
+    const text =
+      o.kind === "recovered"
+        ? `Paid ${fmtMoney(o.amount, { cents: true })} on the ${fmtDate(o.on)} remittance, after a resubmission or appeal.`
+        : o.kind === "partial"
+          ? `Partly paid: ${fmtMoney(o.amount, { cents: true })} on the ${fmtDate(o.on)} remittance. Some lines are still denied.`
+          : o.kind === "denied_again"
+            ? `Decided again on the ${fmtDate(o.on)} remittance and denied again.`
+            : `The original claim was paid ${fmtMoney(o.amount, { cents: true })} on ${fmtDate(o.on)}, so this duplicate needs no action.`;
+    panel.appendChild(
+      el(
+        "div",
+        { class: `dh-outcome ${WL_OUTCOME[o.kind].cls}` },
+        icon(WL_OUTCOME[o.kind].icon, "i sm"),
+        el("div", {}, el("strong", {}, WL_OUTCOME[o.kind].label, ". "), text, next ? el("div", {}, el("a", { href: `#/worklist/${encodeURIComponent(next.key)}` }, "Open the newer denial", icon("arrowRight", "i xs"))) : null),
+      ),
+    );
+  }
+  const d = it.drift ? driftById(it.drift) : null;
+  if (d) {
+    panel.appendChild(
+      el(
+        "a",
+        { class: "dh-drift", href: `#/drift/${encodeURIComponent(d.id)}` },
+        icon(KIND_ICON[d.kind] || "activity", "i sm"),
+        el("span", {}, el("strong", {}, "Part of a payer change. "), d.headline),
+        icon("arrowRight", "i sm"),
+      ),
+    );
+  }
+
+  // Why
+  const why = el("section", { class: "dh-sec" }, el("h4", {}, "Why it was denied"));
+  for (const l of it.lines) {
+    why.appendChild(
+      el(
+        "div",
+        { class: "dl" },
+        el(
+          "div",
+          { class: "dl-top" },
+          el("span", { class: "token" }, l.code + (l.mods ? `:${l.mods}` : "")),
+          el("span", { class: "dl-name" }, wl.codes[l.code] || ""),
+          el("span", { class: "dl-amt" }, `${fmtMoney(l.denied, { cents: true })} denied`, l.units && l.units !== 1 ? ` · ${fmtInt(l.units)} units` : "", l.paid ? ` · ${fmtMoney(l.paid, { cents: true })} paid` : ""),
+        ),
+        el("ul", { class: "dl-reasons" }, ...(l.reasons || []).map(([k, amt]) => el("li", {}, el("span", { class: "mono" }, k), el("span", {}, reasonLabel(k)), el("span", { class: "num" }, fmtMoney(amt, { cents: true }))))),
+        l.remarks?.length ? el("ul", { class: "dl-remarks" }, ...l.remarks.map((rc) => el("li", {}, el("span", { class: "mono" }, rc), el("span", {}, wl.remarks[rc] || "Remark code")))) : null,
+      ),
+    );
+  }
+  if (it.also?.length) {
+    why.appendChild(el("p", { class: "dl-also" }, "Billed on the same claim: ", ...it.also.flatMap(([code, mods, paid], i) => [i ? ", " : "", el("span", { class: "mono" }, code + (mods ? `:${mods}` : "")), paid > 0 ? ` (paid ${fmtMoney(paid, { cents: true })})` : " (not paid)"])));
+  }
+  panel.appendChild(why);
+
+  // What to do
+  const todo = el("section", { class: "dh-sec" }, el("h4", {}, "What to do"), el("p", { class: "dh-action" }, el("strong", {}, r.cat.action), el("span", { class: "faint" }, ` · usually ${r.cat.team}`)), el("p", {}, r.cat.detail));
+  if (it.category === "coding" && it.also?.length && it.lines.some((l) => (l.reasons || []).some(([k]) => /-(97|234|236|231)$/.test(k)))) {
+    const with_ = it.also.map((a) => a[0]).join(", ");
+    todo.appendChild(el("p", { class: "tip" }, icon("bulb", "i sm"), el("span", {}, `Billed with ${with_} on the same claim. If the services were separate (different time blocks or body areas), a corrected claim with modifier 59 or XE, XP, XS, XU is the usual fix.`)));
+  }
+  todo.appendChild(el("p", { class: "faint small" }, el("strong", {}, "Recovery estimate. "), recoveryText(r)));
+  panel.appendChild(todo);
+
+  // Work it
+  const rec = work.data.items[it.key] || {};
+  const save = async (patch, msg) => {
+    const next = { ...(work.data.items[it.key] || {}), ...patch, updated: new Date().toISOString() };
+    if (await work.put({ [it.key]: next })) {
+      if (msg) toast(msg);
+      refreshWorklist();
+      const row = worklistRows().find((x) => x.it.key === it.key);
+      if (row && document.body.contains(panel)) fillDrawer(panel, row);
+    }
+  };
+  const statusSeg = el(
+    "div",
+    { class: "seg wrap-seg", role: "group", "aria-label": "Status" },
+    ...Object.entries(WL_STATUS).map(([k, s]) => el("button", { type: "button", "aria-pressed": (rec.status || "open") === k ? "true" : "false", onclick: () => save({ status: k }, `Marked ${s.label.toLowerCase()}`) }, s.label)),
+  );
+  const who = el("input", { class: "search-input", type: "text", value: rec.assignee || "", placeholder: "Unassigned", "aria-label": "Assigned to", list: "wl-people", maxlength: 80, onchange: (e) => save({ assignee: e.target.value.trim() }, e.target.value.trim() ? `Assigned to ${e.target.value.trim()}` : "Unassigned") });
+  const note = el("textarea", { class: "note-input", rows: 3, placeholder: "Add a note: who you called, what you sent, reference numbers…", "aria-label": "New note", maxlength: 4000 });
+  const notes = (rec.notes || []).slice().reverse();
+  const workSec = el(
+    "section",
+    { class: "dh-sec dh-work" },
+    el("h4", {}, "Work it"),
+    o ? el("p", { class: "faint small" }, "The outcome above comes from the remittances. You can still record what you did.") : null,
+    el("label", { class: "fld" }, el("span", {}, "Status"), statusSeg),
+    el("label", { class: "fld" }, el("span", {}, "Assigned to"), who, peopleList()),
+    el(
+      "form",
+      { class: "fld", onsubmit: (e) => { e.preventDefault(); const t = note.value.trim(); if (!t) return; save({ notes: [...(rec.notes || []), { at: new Date().toISOString(), text: t }] }, "Note added"); } },
+      el("span", {}, "Notes"),
+      note,
+      el("div", { class: "btn-row" }, el("button", { class: "btn", type: "submit" }, icon("check", "i sm"), "Add note"), el("span", { class: "faint small" }, work.where())),
+    ),
+    notes.length
+      ? el(
+          "ol",
+          { class: "notes-list" },
+          ...notes.map((n) =>
+            el(
+              "li",
+              {},
+              el("div", { class: "n-meta" }, new Date(n.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), el("button", { class: "linkish", type: "button", onclick: () => save({ notes: (rec.notes || []).filter((x) => x !== n) }, "Note removed") }, "Remove")),
+              el("p", {}, n.text),
+            ),
+          ),
+        )
+      : null,
+  );
+  panel.appendChild(workSec);
+  panel.appendChild(
+    el(
+      "div",
+      { class: "dh-foot" },
+      el("button", { class: "btn primary", type: "button", onclick: async () => toast((await copyText(appealLetter(r))) ? `${r.cat.kind === "correct" ? "Cover letter" : "Appeal letter"} copied. Fill in the bracketed parts.` : "Copy was blocked by the browser") }, icon("copy", "i sm"), r.cat.kind === "correct" ? "Copy cover letter" : "Copy appeal letter"),
+      el("button", { class: "btn", type: "button", onclick: async () => toast((await copyText(denialSummary(r))) ? "Claim summary copied" : "Copy was blocked by the browser") }, icon("copy", "i sm"), "Copy summary"),
+    ),
+  );
+}
+
+function denialSummary(r) {
+  const it = r.it;
+  const wl = state.report.worklist;
+  const out = [
+    `Claim ${it.claim}${it.icn ? ` (payer claim ${it.icn})` : ""} · ${r.payer}`,
+    `Date of service: ${it.dos ? fmtDate(it.dos) : "not given"} · denied on the ${fmtDate(it.on)} remittance`,
+    `Denied: ${fmtMoney(it.denied, { cents: true })} of ${fmtMoney(it.billed, { cents: true })} billed`,
+    ...it.lines.map((l) => `- ${l.code}${l.mods ? `:${l.mods}` : ""}: ${(l.reasons || []).map(([k]) => `${k} ${wl.reasons[k]?.label || ""}`).join("; ")}${l.remarks?.length ? ` · ${l.remarks.join(", ")}` : ""}`),
+    `Cause: ${r.cat.label} (${r.cat.team}). Next step: ${r.cat.action}.`,
+    r.bucket === "resolved" ? "" : `Appeal deadline: ${fmtDate(isoDay(r.deadline))} (${leftText(r.left).toLowerCase()})`,
+  ];
+  return out.filter(Boolean).join("\n");
+}
+
+function appealLetter(r) {
+  const it = r.it;
+  const wl = state.report.worklist;
+  const services = it.lines.map((l) => `  ${l.code}${l.mods ? `-${l.mods.replace(/:/g, "-")}` : ""}  ${fmtMoney(l.billed, { cents: true })} billed, denied ${(l.reasons || []).map(([k]) => `${k} (${wl.reasons[k]?.label || "see remittance"})`).join(", ")}`);
+  const body = {
+    auth: "Authorization for this service [was obtained on DATE, number NUMBER / is requested retroactively because REASON]. Please apply it and reprocess the claim.",
+    eligibility: "The patient had active coverage with your plan on the date of service, as the enclosed eligibility response shows. Please reprocess the claim.",
+    cob: "Your plan is [primary / secondary] for this patient on the date of service. The other payer's explanation of benefits is enclosed. Please reprocess the claim accordingly.",
+    coding: "The services billed were distinct and separately identifiable: they were performed [in separate time blocks / on separate body areas], as the enclosed treatment notes show. [We have appended modifier 59 / XE / XP / XS / XU to indicate this.] Please process the corrected line(s).",
+    info: "We have corrected the missing or invalid information [describe the correction]. Please process the corrected claim.",
+    necessity: "The service was medically necessary, as documented in the enclosed plan of care and visit notes, and meets the criteria of your policy [policy name or number]. Please reconsider the denial.",
+    noncovered: "We believe this service is covered under the patient's plan [explain the benefit]. Please review the denial.",
+    limits: "The patient had not reached the plan's limit for this service on the date of service [explain the count]. Please review the denial.",
+    timely: "The claim was first submitted on [DATE], within your filing limit, as the enclosed clearinghouse acceptance report shows. Please reprocess the claim.",
+    duplicate: "This claim is not a duplicate: [explain how it differs from the earlier claim, or that the earlier claim was not paid]. Please reprocess it.",
+    provider: "The rendering provider [NAME, NPI] was enrolled and in network with your plan on the date of service (effective [DATE]). Please reprocess the claim.",
+    other: "We believe this denial was made in error because [explain]. Please review and reprocess the claim.",
+  }[it.category] || "We believe this denial was made in error because [explain]. Please review and reprocess the claim.";
+  return [
+    "[Date]",
+    "",
+    r.payer,
+    "Appeals / Provider Disputes",
+    "[Payer appeals address]",
+    "",
+    r.cat.kind === "correct" ? "Re: Corrected claim" : "Re: Request for reconsideration",
+    "Patient: [Patient name]    Member ID: [Member ID]",
+    `Payer claim number: ${it.icn || "[number]"}    Our claim number: ${it.claim}`,
+    `Date of service: ${it.dos ? fmtDate(it.dos, "long") : "[date]"}    Remittance date: ${fmtDate(it.on, "long")}`,
+    `Amount denied: ${fmtMoney(it.denied, { cents: true })}`,
+    "",
+    "Service(s):",
+    ...services,
+    "",
+    "To whom it may concern,",
+    "",
+    r.cat.kind === "correct" ? `Enclosed is a corrected claim for the denial above. ${body}` : `We are requesting reconsideration of the denial above. ${body}`,
+    "",
+    `Please reprocess the claim and issue payment of ${fmtMoney(it.denied, { cents: true })}.`,
+    "",
+    "Enclosures: [remittance advice, claim, supporting documentation]",
+    "",
+    "Sincerely,",
+    "",
+    "[Name, title]",
+    "[Practice name · NPI · phone]",
+  ].join("\n");
+}
+
+/* ------------------------------------------------------- export, settings */
+
+function exportWorklist() {
+  const list = wlSorted(wlFiltered(worklistRows()));
+  const wl = state.report.worklist;
+  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const rows = [["priority", "claim", "payer_claim_id", "payer", "date_of_service", "denied_on", "appeal_deadline", "days_left", "codes", "reasons", "remarks", "cause", "team", "next_step", "billed", "denied", "likely_recovery", "expected", "status", "assignee", "outcome", "outcome_date", "recovered", "last_note"]];
+  for (const r of list) {
+    const it = r.it;
+    const last = r.rec?.notes?.length ? r.rec.notes[r.rec.notes.length - 1].text : "";
+    rows.push([
+      r.priority ? WL_PRIORITY[r.priority].label : "",
+      it.claim,
+      it.icn,
+      r.payer,
+      it.dos || "",
+      it.on,
+      isoDay(r.deadline),
+      r.bucket === "resolved" ? "" : r.left,
+      it.lines.map((l) => l.code + (l.mods ? `:${l.mods}` : "")).join(" "),
+      [...new Set(it.lines.flatMap((l) => (l.reasons || []).map((x) => x[0])))].map((k) => `${k} ${wl.reasons[k]?.label || ""}`.trim()).join("; "),
+      [...new Set(it.lines.flatMap((l) => l.remarks || []))].join(" "),
+      r.cat.label,
+      r.cat.team,
+      r.cat.action,
+      it.billed.toFixed(2),
+      it.denied.toFixed(2),
+      it.likely.toFixed(2),
+      r.expected.toFixed(2),
+      (WL_STATUS[r.status] || WL_STATUS.open).label,
+      r.rec?.assignee || "",
+      r.outcome ? WL_OUTCOME[r.outcome.kind].label : "",
+      r.outcome?.on || "",
+      r.outcome?.amount ? r.outcome.amount.toFixed(2) : "",
+      last,
+    ]);
+  }
+  const blob = new Blob(["\ufeff" + rows.map((row) => row.map(esc).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = el("a", { href: URL.createObjectURL(blob), download: `denial-worklist-${isoDay(wlAsOf())}.csv` });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast(`Exported ${plural(list.length, "denial")}`);
+}
+
+function openWlSettings() {
+  if (document.querySelector(".modal-backdrop")) return;
+  const prevFocus = document.activeElement;
+  const s = work.data.settings;
+  const payers = state.report.payers;
+  const close = () => { backdrop.remove(); prevFocus?.focus?.(); };
+  const days = el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, value: s.appeal_days, "aria-label": "Default appeal window in days", required: "" });
+  const per = payers.map((p) => ({ p, input: el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, placeholder: String(s.appeal_days), value: s.payer_days[p.id] || "", "aria-label": `Appeal window for ${p.name}` }) }));
+  days.addEventListener("input", () => { for (const x of per) x.input.placeholder = days.value || "90"; });
+  let armed = false;
+  const clearBtn = el("button", { class: "btn ghost danger", type: "button", onclick: async () => {
+    if (!armed) { armed = true; clearBtn.textContent = "Click again to clear every status, assignee and note"; return; }
+    const items = Object.fromEntries(Object.keys(work.data.items).map((k) => [k, null]));
+    if (await work.put(items)) toast("Saved work cleared");
+    close();
+    render({ keepScroll: true });
+  } }, "Clear saved work");
+  const form = el(
+    "form",
+    { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": "Appeal windows", onsubmit: async (e) => {
+      e.preventDefault();
+      const d = Math.round(Number(days.value));
+      if (!(d >= 1 && d <= 3650)) { days.focus(); return; }
+      const payer_days = {};
+      for (const { p, input } of per) { const v = Math.round(Number(input.value)); if (input.value !== "" && v >= 1 && v <= 3650 && v !== d) payer_days[p.id] = v; }
+      if (await work.put({}, { appeal_days: d, payer_days })) toast("Appeal windows saved");
+      close();
+      render({ keepScroll: true });
+    } },
+    el("div", { class: "modal-head" }, el("h3", {}, "Appeal windows"), el("button", { class: "icon-btn", type: "button", "aria-label": "Close", onclick: close }, icon("x"))),
+    el("p", { class: "muted" }, "Days from the denial’s remittance date to the appeal deadline. Payers and contracts differ, and many allow 90 to 180 days; check yours. The default is deliberately on the short side."),
+    el("label", { class: "fld row" }, el("span", {}, "Every payer, unless set below"), days, el("span", { class: "faint" }, "days")),
+    el("div", { class: "per-payer" }, ...per.map(({ p, input }) => el("label", { class: "fld row" }, el("span", {}, p.name), input, el("span", { class: "faint" }, "days")))),
+    el("p", { class: "faint small" }, icon(work.backend === "server" ? "database" : "lock", "i xs"), " ", work.where(), "."),
+    el("div", { class: "modal-foot" }, clearBtn, el("span", { style: { flex: 1 } }), el("button", { class: "btn", type: "button", onclick: close }, "Cancel"), el("button", { class: "btn primary", type: "submit" }, "Save")),
+  );
+  const backdrop = el("div", { class: "modal-backdrop", onclick: (e) => { if (e.target === backdrop) close(); }, onkeydown: (e) => { if (e.key === "Escape") { e.preventDefault(); close(); } } }, form);
+  document.body.appendChild(backdrop);
+  days.focus();
+  days.select();
+}
+
+/* ------------------------------------------------- hooks elsewhere in the UI */
+
+function worklistStrip() {
+  if (!state.report.worklist) return null;
+  const { todo, soon } = worklistSummary();
+  const expected = sumOf(todo, (r) => r.expected);
+  return el(
+    "a",
+    { class: "card wl-strip", href: "#/worklist" },
+    el("span", { class: "ws-icon" }, icon("table")),
+    el(
+      "span",
+      { class: "ws-text" },
+      el("strong", {}, todo.length ? `${plural(todo.length, "denied claim")} to work` : "No denials waiting to be worked"),
+      el("span", {}, todo.length ? `${fmtMoney(sumOf(todo, (r) => r.it.denied))} denied · about ${fmtMoney(expected)} recoverable · ${fmtInt(soon.length)} due in 14 days` : "Open the worklist to see resolved and past-deadline denials"),
+    ),
+    el("span", { class: "btn" }, "Open worklist", icon("arrowRight", "i sm")),
+  );
+}
+
+function driftWorklistLink(d) {
+  if (!state.report.worklist) return null;
+  const rows = worklistRows().filter((r) => r.it.drift === d.id);
+  if (!rows.length) return null;
+  const todo = rows.filter((r) => r.bucket === "todo");
+  return el(
+    "button",
+    { class: "dh-drift as-btn", type: "button", onclick: () => { Object.assign(state.wl, { view: "all", drift: d.id, payer: "all", cat: "all", team: "all", who: "all", q: "", shown: 50 }); go("#/worklist"); } },
+    icon("table", "i sm"),
+    el("span", {}, el("strong", {}, `${plural(rows.length, "denied claim")} from this change are in the worklist. `), todo.length ? `${fmtInt(todo.length)} still to work, ${fmtMoney(sumOf(todo, (r) => r.it.denied))} denied.` : "None left to work."),
+    icon("arrowRight", "i sm"),
+  );
+}
+
 /* =============================================================== palette */
 
 function openPalette() {
   if (document.querySelector(".palette-backdrop")) return;
   const prevFocus = document.activeElement;
-  const input = el("input", { type: "text", placeholder: "Search drifts, payers, codes, reasons…", "aria-label": "Search", autocomplete: "off", spellcheck: "false" });
+  const input = el("input", { type: "text", placeholder: "Search drifts, payers, codes, claim numbers…", "aria-label": "Search", autocomplete: "off", spellcheck: "false" });
   const list = el("div", { class: "palette-list", role: "listbox" });
   let items = [], sel = 0;
   const close = () => { backdrop.remove(); prevFocus?.focus?.(); };
   const pages = [
     { group: "Go to", icon: "activity", title: "Overview", sub: "Drifts, timeline and impact", run: () => go("#/") },
+    { group: "Go to", icon: "table", title: "Worklist", sub: "Denied claims to work", run: () => go("#/worklist") },
     { group: "Go to", icon: "grid", title: "Payers", sub: "Learned fingerprints", run: () => go("#/payers") },
     { group: "Go to", icon: "database", title: "Data & method", sub: "Files and how detection works", run: () => go("#/data") },
     { group: "Actions", icon: document.documentElement.dataset.theme === "light" ? "moon" : "sun", title: "Toggle theme", sub: "Switch between light and dark", run: toggleTheme },
@@ -1815,10 +2783,11 @@ function openPalette() {
     ...drifts().map((d) => ({ group: "Drifts", icon: (SEV[d.severity] || SEV.low).icon, title: d.headline, sub: `${d.kind_label} · ${impactText(d)}`, run: () => go(`#/drift/${encodeURIComponent(d.id)}`), hay: `${d.headline} ${d.code} ${d.carc} ${d.kind_label} ${d.code_label}` })),
     ...state.report.payers.map((p) => ({ group: "Payers", icon: "building", title: p.name, sub: `${p.state} · ${fmtInt(p.lines)} lines · ${p.cadence}`, run: () => go(`#/payer/${encodeURIComponent(p.id)}`), hay: `${p.name} ${p.id}` })),
     ...pages.map((x) => ({ ...x, hay: `${x.title} ${x.sub}` })),
+    ...(state.report.worklist ? worklistRows() : []).map((w) => ({ group: "Denied claims", claim: true, icon: "file", title: `${w.it.claim} · ${w.payer}`, sub: `${w.it.reason} ${codesText(w.it)} · ${fmtMoney(w.it.denied, { cents: true })} · ${w.outcome ? WL_OUTCOME[w.outcome.kind].label : (WL_STATUS[w.status] || WL_STATUS.open).label}`, run: () => go(`#/worklist/${encodeURIComponent(w.it.key)}`), hay: `${w.it.claim} ${w.it.icn || ""}` })),
   ];
   const draw = () => {
     const q = input.value.trim().toLowerCase();
-    items = q ? all.filter((x) => q.split(/\s+/).every((t) => x.hay.toLowerCase().includes(t))) : all;
+    items = q ? all.filter((x) => q.split(/\s+/).every((t) => x.hay.toLowerCase().includes(t))) : all.filter((x) => !x.claim);
     sel = Math.min(sel, Math.max(0, items.length - 1));
     list.textContent = "";
     if (!items.length) { list.appendChild(el("div", { class: "palette-group" }, "No matches")); return; }
@@ -1862,16 +2831,19 @@ function render(opts = {}) {
   const y = window.scrollY;
   const route = parseRoute();
   overviewRefs = null;
+  wlRefs = null;
+  if (route.name !== "worklist" || !route.key) closeDrawer();
   app.textContent = "";
   app.appendChild(topbar(route));
   let page;
-  if (route.name === "payers") page = payersPage();
+  if (route.name === "worklist") page = worklistPage(route);
+  else if (route.name === "payers") page = payersPage();
   else if (route.name === "payer") page = payerPage(route.id);
   else if (route.name === "data") page = dataPage();
   else page = overview(route);
   app.appendChild(page);
   app.appendChild(footer());
-  const titles = { overview: "Overview", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
+  const titles = { overview: "Overview", worklist: "Worklist", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
   document.title = `${titles[route.name] || "Overview"} · Payer Drift`;
   if (opts.keepScroll) window.scrollTo(0, y);
   else if (!route.drift) window.scrollTo(0, 0);
@@ -1880,6 +2852,11 @@ function render(opts = {}) {
 
 window.addEventListener("hashchange", () => {
   const route = parseRoute();
+  if (route.name === "worklist" && wlRefs && document.body.contains(wlRefs.page)) {
+    if (route.key) openDenial(route.key);
+    else closeDrawer();
+    return;
+  }
   if (route.name === "overview" && route.drift && overviewRefs && document.body.contains(overviewRefs.feed)) {
     selectDrift(route.drift, true);
     return;
@@ -1899,8 +2876,26 @@ window.addEventListener("resize", () => {
 window.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); return; }
-  if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop")) return;
-  if (e.key === "/") { const s = overviewRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  const drawer = document.querySelector(".drawer");
+  if (drawer && !document.querySelector(".palette-backdrop, .modal-backdrop")) {
+    if (e.key === "Tab") {
+      // Keep focus inside the open drawer.
+      const f = [...drawer.querySelectorAll("button:not([disabled]), a[href], input, textarea, select")].filter((x) => x.offsetParent !== null);
+      if (f.length && (e.shiftKey ? document.activeElement === f[0] : document.activeElement === f[f.length - 1])) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
+      else if (f.length && !drawer.contains(document.activeElement)) { e.preventDefault(); f[0].focus(); }
+      return;
+    }
+    if (e.key === "Escape") { e.preventDefault(); if (typing) document.activeElement.blur(); else closeDenial(); return; }
+    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "j" || e.key === "k")) { e.preventDefault(); stepDenial(e.key === "j" ? 1 : -1); return; }
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop, .modal-backdrop")) return;
+  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  else if ((e.key === "j" || e.key === "k") && wlRefs && document.body.contains(wlRefs.page)) {
+    const rows = [...wlRefs.tableHost.querySelectorAll("tbody tr")];
+    const i = rows.indexOf(document.activeElement);
+    const next = rows[Math.max(0, Math.min(rows.length - 1, i < 0 ? 0 : i + (e.key === "j" ? 1 : -1)))];
+    if (next) { e.preventDefault(); next.focus(); next.scrollIntoView({ block: "nearest" }); }
+  }
   else if (e.key.toLowerCase() === "t") toggleTheme();
   else if ((e.key === "j" || e.key === "k") && overviewRefs) {
     const list = filtered();
@@ -1915,6 +2910,7 @@ state.reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").match
 (async () => {
   try {
     state.report = await loadReport();
+    await work.load();
     render();
     probeEngine();
   } catch (err) {

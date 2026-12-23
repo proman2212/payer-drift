@@ -341,6 +341,10 @@ pub fn detect(ds: &Dataset, cfg: &Config) -> Vec<Drift> {
     let Some(as_of) = ds.last_date() else {
         return Vec::new();
     };
+    // Learn from first-pass decisions only: a later appeal or resubmission
+    // outcome is not how the payer adjudicates new claims.
+    let first_pass = ds.first_pass();
+    let ds: &Dataset = &first_pass;
     let mut expected_acc: HashMap<(u16, u32), Vec<f64>> = HashMap::new();
     for l in ds.lines.iter().filter(|l| !l.denied && l.paid > 0.0) {
         expected_acc

@@ -42,6 +42,14 @@ enum Cmd {
         host: String,
         #[arg(short, long, default_value_t = 7835)]
         port: u16,
+        /// Save the denial worklist (statuses, assignees, notes) to this file,
+        /// even for the demo. Default: payer-drift-worklist.json in the current
+        /// folder once your own files are loaded; the demo saves in the browser.
+        #[arg(long, value_name = "FILE")]
+        worklist: Option<PathBuf>,
+        /// Keep the worklist in the browser only; write no file.
+        #[arg(long, conflicts_with = "worklist")]
+        no_save: bool,
     },
     /// Print detected drifts to the terminal.
     Scan {
@@ -147,15 +155,27 @@ fn print_drift(p: &Paint, d: &Drift) {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Serve { source, host, port } => {
+        Cmd::Serve {
+            source,
+            host,
+            port,
+            worklist,
+            no_save,
+        } => {
             let ds = load(&source)?;
+            let explicit = worklist.is_some();
+            let work_path = match worklist {
+                Some(p) => Some(p),
+                None if no_save => None,
+                None => Some(PathBuf::from("payer-drift-worklist.json")),
+            };
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .context("invalid --host/--port")?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(server::serve(ds, addr, source.seed))?;
+            rt.block_on(server::serve(ds, addr, source.seed, work_path, explicit))?;
         }
         Cmd::Scan { source, json } => {
             let ds = load(&source)?;

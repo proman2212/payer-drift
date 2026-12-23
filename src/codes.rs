@@ -22,29 +22,76 @@ pub fn carc_label(reason: &str) -> &'static str {
         "2" => "Coinsurance amount",
         "3" => "Co-payment amount",
         "4" => "Procedure code inconsistent with modifier, or required modifier missing",
+        "5" => "Procedure code or bill type inconsistent with the place of service",
+        "6" => "Procedure inconsistent with the patient's age",
+        "7" => "Procedure inconsistent with the patient's gender",
+        "8" => "Procedure code inconsistent with the provider type or specialty",
+        "9" => "Diagnosis inconsistent with the patient's age",
+        "10" => "Diagnosis inconsistent with the patient's gender",
+        "11" => "Diagnosis inconsistent with the procedure",
+        "15" => "Authorization number missing, invalid or not for this service or provider",
         "16" => "Claim or service lacks information or has billing errors",
         "18" => "Exact duplicate claim or service",
+        "24" => "Covered under a capitation agreement or managed care plan",
         "22" => "May be covered by another payer (coordination of benefits)",
         "23" => "Impact of prior payer adjudication",
         "26" => "Expenses incurred before coverage",
         "27" => "Expenses incurred after coverage terminated",
         "29" => "Time limit for filing has expired",
+        "31" => "Patient cannot be identified as an insured of this payer",
+        "32" => "Patient is not an eligible dependent",
+        "33" => "Insured has no dependent coverage",
+        "35" => "Lifetime benefit maximum reached",
+        "38" => "Services not provided or authorized by designated providers",
+        "39" => "Services denied when authorization was requested",
+        "40" => "Charges do not meet the requirements for emergency or urgent care",
+        "42" => "Charges exceed the maximum allowable amount",
         "45" => "Charge exceeds fee schedule or contracted amount",
+        "49" => "Routine or preventive service not covered",
         "50" => "Not deemed a medical necessity by the payer",
+        "52" => "Referring, prescribing or rendering provider not eligible",
+        "55" => "Procedure or treatment considered experimental or investigational",
+        "56" => "Procedure or treatment not shown to be effective",
         "59" => "Processed under multiple or concurrent procedure rules",
+        "62" => "Precertification or authorization absent or exceeded",
+        "94" => "Processed in excess of charges",
         "96" => "Non-covered charge(s)",
         "97" => "Benefit included in the payment for another service already adjudicated",
         "109" => "Not covered by this payer or contractor",
         "119" => "Benefit maximum for this period or occurrence reached",
+        "125" => "Submission or billing error",
+        "131" => "Claim-specific negotiated discount",
+        "140" => "Patient's health ID number and name do not match",
+        "144" => "Incentive adjustment",
+        "146" => "Diagnosis invalid for the date of service",
+        "149" => "Lifetime benefit maximum reached for this service",
+        "150" => "Information submitted does not support this level of service",
         "151" => "Information submitted does not support this many services or this frequency",
+        "152" => "Information submitted does not support this length of service",
         "167" => "Diagnosis is not covered",
+        "170" => "Not paid when performed or billed by this type of provider",
+        "177" => "Patient has not met the plan's eligibility requirements",
+        "181" => "Procedure code invalid on the date of service",
+        "182" => "Modifier invalid on the date of service",
+        "185" => "Rendering provider not eligible to perform the service billed",
+        "189" => "Unlisted code billed when a specific code exists",
         "197" => "Precertification, authorization or notification absent",
         "198" => "Precertification or authorization exceeded",
+        "200" => "Expenses incurred during a lapse in coverage",
         "204" => "Service not covered under the patient's current benefit plan",
+        "226" => "Information requested from the provider was not provided",
+        "227" => "Information requested from the patient was not provided",
+        "231" => "Mutually exclusive procedures cannot be done on the same day",
+        "234" => "Procedure is not paid separately",
         "236" => "Procedure combination not compatible on the same day (NCCI)",
+        "237" => "Legislated or regulatory penalty",
         "242" => "Services not provided by network or primary care providers",
+        "243" => "Services not authorized by network or primary care providers",
+        "251" => "Attachment or documentation received was incomplete",
         "252" => "An attachment or other documentation is required",
         "253" => "Sequestration: reduction of federal payment",
+        "288" => "Referral absent",
+        "B7" => "Provider not certified or eligible to be paid for this service on this date",
         _ => "Adjustment reason (see X12 CARC list)",
     }
 }
@@ -188,4 +235,165 @@ pub fn is_routine(group: &str, reason: &str) -> bool {
         (group, reason),
         ("CO", "45") | ("PR", "1") | ("PR", "2") | ("PR", "3") | ("CO", "253") | ("OA", "23")
     )
+}
+
+/// A root cause for denials: who usually owns it, what to do next and how
+/// often that kind of denial is recovered when worked. The recovery rate is
+/// a default for practices with no history yet; the worklist blends it with
+/// what the practice's own remittances show.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DenialCategory {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub team: &'static str,
+    /// appeal, correct, redirect, patient or review
+    pub kind: &'static str,
+    pub action: &'static str,
+    pub detail: &'static str,
+    pub base: f64,
+}
+
+pub const CATEGORIES: &[DenialCategory] = &[
+    DenialCategory {
+        id: "auth",
+        label: "Authorization",
+        team: "Front desk",
+        kind: "appeal",
+        action: "Get retro-authorization, then appeal",
+        detail: "Check whether the payer allows retro-authorization for this service. Put the authorization number on a corrected claim or attach it to the appeal, and add an authorization check for this payer and code at scheduling.",
+        base: 0.40,
+    },
+    DenialCategory {
+        id: "eligibility",
+        label: "Eligibility",
+        team: "Front desk",
+        kind: "redirect",
+        action: "Verify coverage and bill the right payer",
+        detail: "Run an eligibility check for the date of service. If another plan was active, bill it; if no coverage was active, bill the patient.",
+        base: 0.35,
+    },
+    DenialCategory {
+        id: "cob",
+        label: "Coordination of benefits",
+        team: "Billing",
+        kind: "redirect",
+        action: "Fix the payer order and resubmit",
+        detail: "Confirm which plan was primary on the date of service, update the patient's coverage order, and resubmit with the other payer's EOB.",
+        base: 0.55,
+    },
+    DenialCategory {
+        id: "coding",
+        label: "Coding and bundling",
+        team: "Coding",
+        kind: "correct",
+        action: "Correct the coding and resubmit",
+        detail: "Check modifiers and code pairs against the payer's edits (NCCI for bundling). Send a corrected claim, or appeal with notes showing the service was distinct.",
+        base: 0.50,
+    },
+    DenialCategory {
+        id: "info",
+        label: "Missing information",
+        team: "Billing",
+        kind: "correct",
+        action: "Fix the missing field and resubmit",
+        detail: "The remark codes name the missing or invalid element. Correct it at the source and resubmit; this is a correction, not an appeal.",
+        base: 0.70,
+    },
+    DenialCategory {
+        id: "necessity",
+        label: "Medical necessity",
+        team: "Clinical",
+        kind: "appeal",
+        action: "Appeal with clinical documentation",
+        detail: "Pull the plan of care and visit notes, compare them with the payer's medical policy, and appeal where the documentation supports the service.",
+        base: 0.40,
+    },
+    DenialCategory {
+        id: "noncovered",
+        label: "Not covered",
+        team: "Front desk",
+        kind: "patient",
+        action: "Bill the patient if a waiver was signed",
+        detail: "The plan does not cover this service. If the patient signed a waiver or financial agreement before the visit, bill them; otherwise write it off and add a benefits check for this service.",
+        base: 0.15,
+    },
+    DenialCategory {
+        id: "limits",
+        label: "Benefit limit",
+        team: "Front desk",
+        kind: "patient",
+        action: "Check the visit count, then bill secondary or patient",
+        detail: "The plan's limit for this service was reached. Confirm the count, bill any secondary coverage, then the patient where they agreed to pay.",
+        base: 0.20,
+    },
+    DenialCategory {
+        id: "timely",
+        label: "Timely filing",
+        team: "Billing",
+        kind: "appeal",
+        action: "Appeal with proof of timely filing",
+        detail: "Find the clearinghouse acceptance report for the original submission and appeal with it. Without proof, this is usually a write-off.",
+        base: 0.15,
+    },
+    DenialCategory {
+        id: "duplicate",
+        label: "Duplicate",
+        team: "Billing",
+        kind: "review",
+        action: "Check whether the original was paid",
+        detail: "Usually the original claim was already paid and nothing more is owed. If it was not, resubmit as a corrected claim rather than a new one.",
+        base: 0.05,
+    },
+    DenialCategory {
+        id: "provider",
+        label: "Provider enrollment",
+        team: "Credentialing",
+        kind: "appeal",
+        action: "Check enrollment and network status",
+        detail: "Confirm the rendering provider was enrolled and in network with this payer on the date of service, then ask for reprocessing or appeal.",
+        base: 0.30,
+    },
+    DenialCategory {
+        id: "other",
+        label: "Other",
+        team: "Billing",
+        kind: "review",
+        action: "Read the remark codes and decide",
+        detail: "Read the remark codes and the payer's notes to decide whether to correct, appeal or write off.",
+        base: 0.30,
+    },
+];
+
+pub fn category(id: &str) -> &'static DenialCategory {
+    CATEGORIES
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap_or(&CATEGORIES[CATEGORIES.len() - 1])
+}
+
+/// The root cause of a denial reason, or `None` when the adjustment is a
+/// pricing or cost-sharing mechanic rather than a denial.
+pub fn denial_category(group: &str, reason: &str) -> Option<&'static DenialCategory> {
+    if group == "CR" || is_routine(group, reason) {
+        return None;
+    }
+    let id = match reason {
+        // Cost sharing and pricing: not denials.
+        "1" | "2" | "3" | "42" | "45" | "59" | "66" | "94" | "100" | "104" | "131" | "144"
+        | "237" | "253" => return None,
+        "15" | "39" | "62" | "197" | "198" | "243" | "288" => "auth",
+        "24" | "26" | "27" | "31" | "32" | "33" | "109" | "140" | "177" | "200" => "eligibility",
+        "22" | "23" => "cob",
+        "4" | "5" | "6" | "7" | "9" | "10" | "11" | "40" | "97" | "146" | "181" | "182" | "189"
+        | "231" | "234" | "236" => "coding",
+        "16" | "125" | "226" | "227" | "251" | "252" => "info",
+        "50" | "55" | "56" | "150" | "151" | "152" | "167" => "necessity",
+        "49" | "96" | "204" => "noncovered",
+        "35" | "119" | "149" => "limits",
+        "29" => "timely",
+        "18" => "duplicate",
+        "8" | "38" | "52" | "170" | "171" | "172" | "185" | "242" | "B7" => "provider",
+        _ => "other",
+    };
+    Some(category(id))
 }

@@ -6,3 +6,4 @@ payer-drift-report.html
 *.era
 !examples/*.835
 .DS_Store
+payer-drift-worklist.json

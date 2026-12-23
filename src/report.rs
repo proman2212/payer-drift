@@ -17,6 +17,7 @@ pub struct Report {
     pub payers: Vec<PayerProfile>,
     pub files: Vec<FileRow>,
     pub warnings: Vec<String>,
+    pub worklist: crate::worklist::Worklist,
 }
 
 #[derive(Serialize)]
@@ -198,8 +199,12 @@ pub fn build(ds: &Dataset, cfg: &Config) -> Report {
 /// Build the report as of `now`. The browser engine passes its own clock,
 /// since WebAssembly has none.
 pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedOffset>) -> Report {
-    let drifts = detect::detect(ds, cfg);
-    let range = ds.date_range();
+    let all = ds;
+    let drifts = detect::detect(all, cfg);
+    let range = all.date_range();
+    // Profiles and KPIs describe first-pass adjudication, like detection.
+    let first_pass = all.first_pass();
+    let ds: &Dataset = &first_pass;
     let last = range.map(|r| r.1).unwrap_or_else(|| now.date_naive());
     let recent_start = last - Duration::days(RECENT_DAYS);
     let total_paid: f64 = ds.lines.iter().map(|l| l.paid).sum();
@@ -519,7 +524,8 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
         baseline: ds.lines.iter().any(|l| l.remit < recent_start),
     };
 
-    let mut files: Vec<FileRow> = ds
+    let worklist = crate::worklist::build(all, &drifts);
+    let mut files: Vec<FileRow> = all
         .files
         .iter()
         .map(|f| FileRow {
@@ -544,23 +550,24 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
             product: "Payer Drift",
             version: env!("CARGO_PKG_VERSION"),
             generated_at: now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-            source: ds.source.clone(),
-            synthetic: ds.synthetic,
-            files: ds.files.len(),
-            remittances: ds.files.iter().map(|f| f.remittances).sum(),
-            claims: ds.claims.len(),
-            lines: ds.lines.len(),
+            source: all.source.clone(),
+            synthetic: all.synthetic,
+            files: all.files.len(),
+            remittances: all.files.iter().map(|f| f.remittances).sum(),
+            claims: all.claims.len(),
+            lines: all.lines.len(),
             payers: payers.len(),
             first_date: range.map(|r| r.0),
             last_date: range.map(|r| r.1),
-            total_billed: ds.lines.iter().map(|l| l.charge).sum(),
-            total_paid,
+            total_billed: all.lines.iter().map(|l| l.charge).sum(),
+            total_paid: all.lines.iter().map(|l| l.paid).sum(),
             recent_window_days: RECENT_DAYS,
         },
         kpis,
         drifts,
         payers,
         files,
-        warnings: ds.warnings.iter().take(200).cloned().collect(),
+        warnings: all.warnings.iter().take(200).cloned().collect(),
+        worklist,
     }
 }

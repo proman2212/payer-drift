@@ -7,14 +7,17 @@ use crate::ingest;
 use crate::model::Dataset;
 use crate::report;
 use crate::synth;
+use crate::workstate::{Patch, WorkState};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 pub struct Inner {
@@ -22,6 +25,20 @@ pub struct Inner {
     pub report_json: Arc<String>,
     pub cfg: Config,
     pub seed: u64,
+    pub work: WorkState,
+    /// Where the worklist is saved; `None` leaves it to the browser.
+    pub work_path: Option<PathBuf>,
+    /// Asked for with --worklist, so the demo saves there too. Otherwise the
+    /// synthetic practice keeps its work in the browser, apart from real work.
+    pub work_explicit: bool,
+}
+
+impl Inner {
+    fn work_file(&self) -> Option<&PathBuf> {
+        self.work_path
+            .as_ref()
+            .filter(|_| self.work_explicit || !self.ds.synthetic)
+    }
 }
 
 pub type Shared = Arc<RwLock<Inner>>;
@@ -133,11 +150,98 @@ async fn load_demo(State(s): State<Shared>) -> Response {
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+fn worklist_body(g: &Inner) -> serde_json::Value {
+    match g.work_file() {
+        Some(p) => serde_json::json!({
+            "enabled": true,
+            "saved_to": p.display().to_string(),
+            "state": g.work,
+        }),
+        None => serde_json::json!({ "enabled": false }),
+    }
+}
+
+async fn get_worklist(State(s): State<Shared>) -> Response {
+    match s.read() {
+        Ok(g) => Json(worklist_body(&g)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn post_worklist(State(s): State<Shared>, Json(patch): Json<Patch>) -> Response {
+    let mut g = match s.write() {
+        Ok(g) => g,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(path) = g.work_file().cloned() else {
+        return (StatusCode::CONFLICT, Json(worklist_body(&g))).into_response();
+    };
+    let before = g.work.clone();
+    if let Err(e) = g.work.apply(patch) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
+    if let Err(e) = g.work.save(&path) {
+        g.work = before;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("could not save {}: {e}", path.display()) })),
+        )
+            .into_response();
+    }
+    Json(worklist_body(&g)).into_response()
+}
+
 async fn health() -> &'static str {
     "ok"
 }
 
-pub fn router(state: Shared) -> Router {
+/// Requests must come from the dashboard itself. On loopback the Host header
+/// must name this machine, which stops DNS-rebinding pages from reading the
+/// API, and a request that changes anything must come from the same origin.
+#[derive(Clone, Copy)]
+struct Guard {
+    loopback: bool,
+}
+
+fn host_name(h: &str) -> &str {
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    h.rsplit_once(':').map_or(h, |(name, _)| name)
+}
+
+fn allowed(guard: Guard, method: &Method, headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if guard.loopback && !matches!(host_name(host), "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    if method == Method::GET || method == Method::HEAD {
+        return true;
+    }
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) => origin
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.trim_end_matches('/') == host),
+        None => true,
+    }
+}
+
+async fn guard(State(g): State<Guard>, req: Request, next: Next) -> Response {
+    if allowed(g, req.method(), req.headers()) {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+pub fn router(state: Shared, loopback: bool) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/index.html", get(index))
@@ -147,30 +251,89 @@ pub fn router(state: Shared) -> Router {
         .route("/api/report", get(report_json))
         .route("/api/ingest", post(ingest_file))
         .route("/api/demo", post(load_demo))
+        .route("/api/worklist", get(get_worklist).post(post_worklist))
         .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(Guard { loopback }, guard))
         .with_state(state)
 }
 
-pub async fn serve(ds: Dataset, addr: SocketAddr, seed: u64) -> anyhow::Result<()> {
+pub async fn serve(
+    ds: Dataset,
+    addr: SocketAddr,
+    seed: u64,
+    work_path: Option<PathBuf>,
+    work_explicit: bool,
+) -> anyhow::Result<()> {
+    let work = match &work_path {
+        Some(p) => WorkState::load(p).map_err(|e| {
+            anyhow::anyhow!("could not read the worklist file {}: {e}", p.display())
+        })?,
+        None => WorkState::default(),
+    };
     let mut inner = Inner {
         ds,
         report_json: Arc::new(String::new()),
         cfg: Config::default(),
         seed,
+        work,
+        work_path,
+        work_explicit,
     };
     rebuild(&mut inner);
-    let state: Shared = Arc::new(RwLock::new(inner));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     eprintln!("\n  Payer Drift is running at  http://{local}\n");
+    match (inner.work_file(), &inner.work_path) {
+        (Some(p), _) => eprintln!("  Worklist is saved to {}\n", p.display()),
+        (None, Some(p)) => eprintln!(
+            "  Worklist is kept in the browser for the demo; with your own files it is saved to {}\n",
+            p.display()
+        ),
+        (None, None) => eprintln!("  Worklist is kept in the browser only (--no-save)\n"),
+    }
     if !local.ip().is_loopback() {
         eprintln!("  warning: bound to a non-loopback address; remittance data contains PHI.\n");
     }
-    axum::serve(listener, router(state))
+    let state: Shared = Arc::new(RwLock::new(inner));
+    axum::serve(listener, router(state, local.ip().is_loopback()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn guard_blocks_other_sites() {
+        let g = Guard { loopback: true };
+        assert!(allowed(g, &Method::GET, &headers("127.0.0.1:7835", None)));
+        assert!(allowed(g, &Method::GET, &headers("localhost:7835", None)));
+        assert!(allowed(g, &Method::GET, &headers("[::1]:7835", None)));
+        // DNS rebinding: a foreign name pointing at loopback.
+        assert!(!allowed(
+            g,
+            &Method::GET,
+            &headers("evil.example:7835", None)
+        ));
+        let same = headers("127.0.0.1:7835", Some("http://127.0.0.1:7835"));
+        assert!(allowed(g, &Method::POST, &same));
+        let cross = headers("127.0.0.1:7835", Some("https://evil.example"));
+        assert!(!allowed(g, &Method::POST, &cross));
+        let open = Guard { loopback: false };
+        assert!(allowed(open, &Method::GET, &headers("10.0.0.5:7835", None)));
+    }
 }

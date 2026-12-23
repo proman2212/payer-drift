@@ -89,6 +89,56 @@ fn report_serializes() {
 }
 
 #[test]
+fn demo_worklist_tracks_outcomes_and_links_drifts() {
+    let ds = demo_dataset(835);
+    let report = payer_drift::report::build(&ds, &Config::default());
+    let wl = &report.worklist;
+    assert_eq!(
+        report.drifts.len(),
+        6,
+        "resubmissions must not create drifts"
+    );
+    assert!(wl.items.len() > 1000, "{} denials", wl.items.len());
+    let kind = |k: &str| {
+        wl.items
+            .iter()
+            .filter(|i| i.outcome.as_ref().is_some_and(|o| o.kind == k))
+            .count()
+    };
+    assert!(kind("recovered") > 100, "recovered {}", kind("recovered"));
+    assert!(
+        kind("denied_again") > 50,
+        "denied again {}",
+        kind("denied_again")
+    );
+    let open: Vec<_> = wl.items.iter().filter(|i| i.outcome.is_none()).collect();
+    assert!(open.len() > 500);
+    assert!(wl.items.iter().any(|i| i.repeat));
+    // Every outcome points at a later decision, and keys are unique.
+    let mut keys = std::collections::HashSet::new();
+    for i in &wl.items {
+        assert!(keys.insert(i.key.as_str()), "duplicate key {}", i.key);
+        assert!(i.denied > 0.0 && i.denied <= i.billed + 0.01);
+        assert!((0.0..=1.0).contains(&i.likely));
+        if let Some(o) = &i.outcome {
+            assert!(o.on >= i.on);
+        }
+    }
+    // Denials from the planted CO-97 change are linked to that drift.
+    let co97 = report
+        .drifts
+        .iter()
+        .find(|d| d.carc.as_deref() == Some("CO-97"))
+        .expect("CO-97 drift");
+    let linked = wl
+        .items
+        .iter()
+        .filter(|i| i.drift.as_deref() == Some(co97.id.as_str()))
+        .count();
+    assert!(linked > 10, "{linked} denials linked to the CO-97 drift");
+}
+
+#[test]
 fn csv_template_finds_the_same_changes_as_835s() {
     use payer_drift::{csv, era, ingest, model::Dataset, synth};
     let remittances: Vec<_> = synth::generate(835)

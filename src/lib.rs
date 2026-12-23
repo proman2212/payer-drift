@@ -13,4 +13,6 @@ pub mod report;
 pub mod server;
 pub mod stats;
 pub mod synth;
+pub mod worklist;
+pub mod workstate;
 pub mod x12;

@@ -6,7 +6,7 @@
 
 *"Meridian Mutual began denying 97110 with CO-97 on March 3, 2026."*
 
-**[Live demo](https://proman2212.github.io/payer-drift/)** · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
+**[Live demo](https://proman2212.github.io/payer-drift/)** · [Denial worklist](#the-denial-worklist) · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
 
 [![CI](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-2024_edition-b7410e)
@@ -21,6 +21,8 @@
 Payers change their rules without telling you. A bundling edit, a new prior-auth list, a fee schedule update, a claims system migration. You find out weeks later, when the A/R report looks wrong.
 
 Payer Drift reads the 835 ERA files you already receive (or a CSV export from your billing system), learns each payer's normal behavior (denial patterns per procedure and reason code, allowed amounts, days to pay, payment rhythm) and flags the date that behavior broke. Each alert is a plain sentence, the evidence behind it, the money involved and what to do next.
+
+It also turns every denial into work: a worklist that says why each claim was denied, which team usually fixes it, what it is likely worth, when the appeal window closes, and, once a later remittance arrives, whether the payer paid it.
 
 It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere. The same engine is also compiled to WebAssembly, so the [live demo](https://proman2212.github.io/payer-drift/) can read your own files inside the browser tab without uploading them.
 
@@ -57,6 +59,24 @@ Every alert explains itself:
 
 <img src="docs/payers-dark.webp" alt="Payers page: every payer's learned fingerprint with denial rate, days to pay, paid to billed, payment rhythm and a stability score" width="100%">
 
+## The denial worklist
+
+<img src="docs/worklist-dark.webp" alt="Denial worklist: claims to work, expected recovery, recovered amount and how often resubmissions were paid, with denied amounts broken down by cause" width="100%">
+
+Every denied or partly denied claim in your remittances, ready to work:
+
+- **Why, and who fixes it.** Each reason code is sorted into a cause (authorization, eligibility, coordination of benefits, coding and bundling, missing information, medical necessity, not covered, benefit limit, timely filing, duplicate, provider enrollment) with the team that usually owns it and the next step. Reason and remark codes are spelled out on every line, along with the other services billed on the same claim.
+- **What it's worth.** A likely-recovery rate per denial, learned from how often that payer paid the same kind of denial once it was worked, blended with a default for the cause. Denied amount times that rate gives the expected recovery, and the list is sorted by it.
+- **When it's due.** A deadline from the remittance date and the payer's appeal window (90 days by default; set each payer's own under *Appeal windows*). Priority rises as the deadline gets close: Urgent, High, Normal, Low.
+- **Outcomes without data entry.** When a later 835 decides the same claim again, the denial is marked *Paid later*, *Partly paid* or *Denied again* (with a link to the new denial), and the recovered amount is counted. Duplicates of a claim that was already paid are closed as *Original was paid*.
+- **Linked to payer changes.** Denials caused by a detected drift link to it, and each drift shows how many of its claims are still open.
+- **Work it as a team.** Status, assignee and a notes log on each denial; select several to set status or assignee at once; views for *To work*, *Due in 14 days*, *Waiting on payer*, *Past deadline* and *Resolved*; filters by payer, cause, team and assignee; and search across claim numbers, codes and notes.
+- **Paperwork.** *Copy appeal letter* (or a cover letter for a corrected claim) fills in the claim, services, codes and amounts and leaves patient details as bracketed blanks. *Export CSV* gives the filtered list with deadlines, estimates, status and the last note.
+
+<img src="docs/worklist-light.webp" alt="One denial opened: priority, status and cause; amount denied, likely recovery and days left to appeal; link to the payer change it belongs to; the denied line with its reason and remark codes; what to do next" width="100%">
+
+Where your work is saved depends on how you run it. With your own files on your computer, it goes to `payer-drift-worklist.json` in the folder you start from (or `--worklist FILE`). In the live demo, and for the demo practice, it stays in your browser's local storage. The worklist is matched to denials by payer, claim number and remittance date, so it carries over when you load the same files again with new ones added.
+
 ## Quick start
 
 You need [Rust](https://rustup.rs) 1.87 or newer.
@@ -73,7 +93,7 @@ cd payer-drift
 cargo run --release -- serve --demo
 ```
 
-Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practice with six payers, 20 months, 659 remittance files and about 40,000 service lines. Every alert you see was planted in the generator, so you can check them against the truth in [`src/synth.rs`](src/synth.rs).
+Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practice with six payers, 20 months, 661 remittance files and about 40,400 service lines, including resubmissions and appeals that the payers later paid or denied again. Every alert you see was planted in the generator, so you can check them against the truth in [`src/synth.rs`](src/synth.rs).
 
 ## Use your own data
 
@@ -163,6 +183,7 @@ The baseline is learned from history **before** any active change, so a drift th
 - Delimiters are read from the ISA header, so non-standard element, component and segment separators work.
 - Reads BPR (payment date and method), TRN, DTM\*405, N1\*PR / N1\*PE, REF\*2U, CLP, CAS (claim and line level), SVC, DTM\*472/150/050/232, AMT\*B6 and LQ\*HE.
 - Reversals and corrections (CLP02 = 22) and predetermination claims are left out of the baseline.
+- A claim the payer decides again (a resubmission or appeal: the same claim number, payer and service on a later remittance) becomes the outcome of the first denial and is left out of the baseline, so a wave of appeals doesn't look like a payer change.
 - Claim-level adjustments are spread across the claim's lines; claims without service lines are kept at claim level.
 
 ## Privacy
@@ -171,26 +192,28 @@ Remittances contain PHI. Payer Drift is built to keep it where it is:
 
 - **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export.
 - **Everything runs locally.** The server binds to `127.0.0.1` by default and warns if you bind anything else. There is no telemetry, no CDN and no external request: fonts, scripts and styles are compiled into the binary.
-- **No storage.** Data lives in memory for the life of the process. Nothing is written to disk unless you ask for an `export`.
-- **In the live demo, files stay in the browser.** The Rust engine is compiled to a WebAssembly module with no imports: it can't open a connection, and the page sends nothing anywhere. Files are read in the tab and forgotten when you close or reload it.
+- **Minimal storage.** Remittance data lives in memory for the life of the process. The only file it writes on its own is the worklist (statuses, assignees and notes, keyed by claim number) when you work denials on your own data; `--no-save` keeps that in the browser instead. Notes are whatever you type, so treat the file like your other billing records. Nothing else is written unless you ask for an `export`.
+- **The local server only answers its own page.** It refuses requests whose Host isn't `127.0.0.1`, `localhost` or `[::1]` (so a website can't reach it through DNS rebinding), and changes must come from the same origin as JSON.
+- **In the live demo, files stay in the browser.** The Rust engine is compiled to a WebAssembly module with no imports: it can't open a connection, and the page sends nothing anywhere. Files are read in the tab and forgotten when you close or reload it. Worklist statuses and notes are kept in the browser's local storage on your device; *Appeal windows → Clear saved work* removes them.
 - **The UI treats all file content as untrusted** (text-only DOM writes, a strict Content-Security-Policy).
 
 Claim numbers and payer claim numbers do appear in the evidence tables, since that's what your team needs to act.
 
 ## The dashboard
 
-- **Overview**: revenue at risk each month and where it comes from, active and resolved drifts, a timeline of every onset by payer, and a feed you can filter by status, payer or free text.
+- **Overview**: revenue at risk each month and where it comes from, the denials waiting to be worked, active and resolved drifts, a timeline of every onset by payer, and a feed you can filter by status, payer or free text.
 - **Drift detail**: the full explanation above, with *Acknowledge* (remembered in your browser), *Copy brief* for an email or ticket, and *CSV* of affected claims.
+- **Worklist**: every denial with its cause, team, deadline, likely recovery and outcome, and a panel to work it (above).
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
 - **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, and adjustment reasons then and now.
 - **Data & method**: drop files or a whole folder, download the CSV template with its column guide, the files loaded with any reading notes, and the method in plain language.
 
-Dark and light themes that follow your system (press `t` to switch), a command palette (`⌘K` / `Ctrl K`, or `/`), `j` / `k` to move through alerts, keyboard-navigable charts, and layouts from phone to ultrawide. It respects reduced motion, high-contrast mode and printing.
+Dark and light themes that follow your system (press `t` to switch), a command palette (`⌘K` / `Ctrl K`) that also finds claims by number, `/` to search, `j` / `k` to move through alerts and denials (`Enter` opens one, `x` selects it, `Esc` closes), keyboard-navigable charts, and layouts from phone to ultrawide. It respects reduced motion, high-contrast mode and printing.
 
 ## CLI
 
 ```text
-payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835]
+payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835] [--worklist FILE | --no-save]
 payer-drift scan    [--data PATH ...] [--demo] [--json]
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
 payer-drift demo    [--out demo-835] [--csv]  # write the synthetic practice as .835 files, or one CSV
@@ -202,30 +225,34 @@ payer-drift template [--out payer-drift-template.csv]         # the blank templa
 
 Without `--data`, commands use the synthetic demo practice.
 
-The server also exposes `GET /api/report` (the full report as JSON), `POST /api/ingest?name=FILE` (raw 835 or CSV body) and `GET /healthz`.
+`serve` saves the worklist to `payer-drift-worklist.json` in the current folder once your own files are loaded. `--worklist FILE` saves somewhere else (for the demo too), and `--no-save` keeps it in the browser only.
+
+The server also exposes `GET /api/report` (the full report as JSON, worklist included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
 
 ## Project layout
 
 ```text
 src/
-  x12.rs      X12 tokenizer: ISA delimiter detection, segments, components
-  era.rs      835 parser into remittances, claims, services and adjustments
-  csv.rs      CSV template: column guide, header aliases, parser and 835-to-CSV writer
-  ingest.rs   File discovery and format sniffing (835 or CSV)
-  model.rs    Normalized dataset: interned payers and codes, one row per service line
-  stats.rs    Change-point math: Bernoulli and Gaussian splits, segmentation, p-values
-  detect.rs   Drift detection, episodes, rollup, sizing, explanations
-  report.rs   Payer profiles, KPIs and the JSON report the UI renders
-  codes.rs    CARC, RARC and procedure descriptions and the action playbooks
-  synth.rs    Deterministic generator for the fictional demo practice
-  server.rs   Axum server with embedded assets
-  main.rs     CLI
-wasm/         The engine as a WebAssembly module for the browser (no JS glue, C ABI)
-ui/           Dashboard: vanilla JS and CSS, no build step, embedded at compile time
-tests/        End-to-end detection tests against the planted changes
-examples/     The CSV template and one sample 835 from the demo practice
-scripts/      Static site build and a Node smoke test for the WebAssembly engine
-docs/         The live demo (index.html and engine.wasm) and screenshots
+  x12.rs       X12 tokenizer: ISA delimiter detection, segments, components
+  era.rs       835 parser into remittances, claims, services and adjustments
+  csv.rs       CSV template: column guide, header aliases, parser and 835-to-CSV writer
+  ingest.rs    File discovery and format sniffing (835 or CSV)
+  model.rs     Normalized dataset: interned payers and codes, one row per service line
+  stats.rs     Change-point math: Bernoulli and Gaussian splits, segmentation, p-values
+  detect.rs    Drift detection, episodes, rollup, sizing, explanations
+  report.rs    Payer profiles, KPIs and the JSON report the UI renders
+  worklist.rs  Denials to work: causes, outcomes from later remittances, recovery estimates
+  workstate.rs Saved statuses, assignees, notes and appeal windows
+  codes.rs     CARC, RARC and procedure descriptions, denial causes and the action playbooks
+  synth.rs     Deterministic generator for the fictional demo practice
+  server.rs    Axum server: embedded assets, report and worklist API, request guard
+  main.rs      CLI
+wasm/          The engine as a WebAssembly module for the browser (no JS glue, C ABI)
+ui/            Dashboard: vanilla JS and CSS, no build step, embedded at compile time
+tests/         End-to-end detection tests against the planted changes
+examples/      The CSV template and one sample 835 from the demo practice
+scripts/       Static site build and a Node smoke test for the WebAssembly engine
+docs/          The live demo (index.html and engine.wasm) and screenshots
 ```
 
 ## Development
@@ -238,7 +265,7 @@ cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged.
+The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, and that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 

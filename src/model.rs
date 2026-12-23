@@ -284,6 +284,87 @@ impl Dataset {
         self.files.push(info);
     }
 
+    /// Line index range of each claim (lines are stored claim by claim).
+    pub fn claim_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges = vec![(0usize, 0usize); self.claims.len()];
+        let mut i = 0;
+        while i < self.lines.len() {
+            let c = self.lines[i].claim as usize;
+            let s0 = i;
+            while i < self.lines.len() && self.lines[i].claim as usize == c {
+                i += 1;
+            }
+            ranges[c] = (s0, i);
+        }
+        ranges
+    }
+
+    /// For each claim, whether it re-decides service lines the same payer
+    /// already decided on an earlier remittance: a corrected claim, an
+    /// appeal decision or a reprocessing. Lines match on the claim number,
+    /// procedure code and date of service (or the charge, when there is no
+    /// date), so a practice that reuses claim numbers across visits is not
+    /// mistaken for one that resubmitted.
+    pub fn readjudicated(&self) -> Vec<bool> {
+        let ranges = self.claim_ranges();
+        let mut order: Vec<usize> = (0..self.claims.len()).collect();
+        order.sort_by_key(|&i| (self.claims[i].remit, i));
+        let mut seen: HashMap<(u16, &str, u32, i64), NaiveDate> = HashMap::new();
+        let mut flags = vec![false; self.claims.len()];
+        for ci in order {
+            let c = &self.claims[ci];
+            let (s0, s1) = ranges[ci];
+            let keys: Vec<_> = self.lines[s0..s1]
+                .iter()
+                .map(|l| (c.payer, c.pcn.as_str(), l.code, line_anchor(l)))
+                .collect();
+            flags[ci] = keys
+                .iter()
+                .any(|k| seen.get(k).is_some_and(|&d| d < c.remit));
+            for k in keys {
+                seen.entry(k).or_insert(c.remit);
+            }
+        }
+        flags
+    }
+
+    /// The dataset without re-decided claims: first-pass adjudication only,
+    /// which is what payer behavior is learned from.
+    pub fn first_pass(&self) -> std::borrow::Cow<'_, Dataset> {
+        let flags = self.readjudicated();
+        if !flags.iter().any(|&f| f) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut map = vec![u32::MAX; self.claims.len()];
+        let mut claims = Vec::with_capacity(self.claims.len());
+        for (i, c) in self.claims.iter().enumerate() {
+            if !flags[i] {
+                map[i] = claims.len() as u32;
+                claims.push(c.clone());
+            }
+        }
+        let lines = self
+            .lines
+            .iter()
+            .filter(|l| !flags[l.claim as usize])
+            .map(|l| Line {
+                claim: map[l.claim as usize],
+                ..l.clone()
+            })
+            .collect();
+        std::borrow::Cow::Owned(Dataset {
+            source: self.source.clone(),
+            synthetic: self.synthetic,
+            files: self.files.clone(),
+            payers: self.payers.clone(),
+            claims,
+            lines,
+            codes: self.codes.clone(),
+            carcs: self.carcs.clone(),
+            warnings: self.warnings.clone(),
+        })
+    }
+
     pub fn date_range(&self) -> Option<(NaiveDate, NaiveDate)> {
         let min = self.lines.iter().map(|l| l.remit).min()?;
         let max = self.lines.iter().map(|l| l.remit).max()?;
@@ -292,6 +373,15 @@ impl Dataset {
 
     pub fn last_date(&self) -> Option<NaiveDate> {
         self.date_range().map(|r| r.1)
+    }
+}
+
+/// What identifies a service line across adjudications besides its code:
+/// the date of service, or the charge in cents when there is no date.
+pub fn line_anchor(l: &Line) -> i64 {
+    match l.dos {
+        Some(d) => d.num_days_from_ce() as i64,
+        None => -(l.charge * 100.0).round() as i64 - 1,
     }
 }
 
