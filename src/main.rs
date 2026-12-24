@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use payer_drift::detect::{Config, Drift, fmt_date, fmt_money};
-use payer_drift::{assets, check, era, ingest, model::Dataset, report, server, synth};
+use payer_drift::{assets, check, era, ingest, model::Dataset, report, server, synth, underpay};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
     name = "payer-drift",
     version,
     about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
-    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift check claims.837 --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift check claims.837 --data ./remits\n  payer-drift underpaid --data ./remits --contract fees.csv\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -67,6 +67,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Find underpayments: paid lines allowed below your contracted rate,
+    /// or, for payers without one, below the payer's own usual rate.
+    Underpaid {
+        #[command(flatten)]
+        source: Source,
+        /// Fee schedule CSVs: payer, code and rate per unit, with effective
+        /// dates (see `payer-drift template --contract`). They can also go in
+        /// --data. With the demo, they replace the demo's own.
+        #[arg(long, value_name = "FILE")]
+        contract: Vec<PathBuf>,
+        /// List every underpaid claim, not only the largest.
+        #[arg(long)]
+        all: bool,
+        /// Emit the results as JSON instead.
+        #[arg(long)]
+        json: bool,
+        /// Also write every underpaid line to this CSV, for a reprocessing
+        /// request to the payer.
+        #[arg(long, value_name = "FILE")]
+        csv: Option<PathBuf>,
+    },
     /// Check claims before they are sent: every line against the payer
     /// rules and recent changes learned from your remittances.
     Check {
@@ -106,6 +127,10 @@ enum Cmd {
         /// try `check` on.
         #[arg(long, conflicts_with = "csv")]
         claims: bool,
+        /// Write the practice's fee schedule (its contracted rates) as a CSV
+        /// instead, to try `underpaid` on.
+        #[arg(long, conflicts_with_all = ["csv", "claims"])]
+        contract: bool,
         #[arg(long, default_value_t = 835, hide = true)]
         seed: u64,
     },
@@ -126,6 +151,9 @@ enum Cmd {
         /// The template for claims to check instead of remittances.
         #[arg(long)]
         claims: bool,
+        /// The fee schedule template (contracted rates) instead.
+        #[arg(long, conflicts_with = "claims")]
+        contract: bool,
     },
 }
 
@@ -183,6 +211,173 @@ fn print_drift(p: &Paint, d: &Drift) {
         format!("p = {:.1e}", d.p_value)
     };
     println!("    {}  ·  onset {}  ·  {p_text}", d.impact_label, d.onset);
+    println!();
+}
+
+fn print_underpaid(u: &underpay::Underpaid, all: bool) {
+    let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let s = &u.summary;
+    let int = |n: usize| payer_drift::detect::fmt_int(n as f64);
+    println!();
+    let against = match u.basis {
+        "contract" => format!(
+            "all against your contract ({} rates)",
+            int(u.coverage.rates)
+        ),
+        "mixed" => format!(
+            "{} against your contract, {} against payers' usual rates",
+            int(s.contract_lines),
+            int(s.usual_lines)
+        ),
+        "usual" => {
+            "against each payer's usual rate: no fee schedule loaded (--contract FILE)".into()
+        }
+        _ => "nothing could be compared".into(),
+    };
+    println!(
+        "  {}  {} paid lines compared, {against}",
+        p.c("1", "Underpayments"),
+        int(s.compared_lines)
+    );
+    if let Some(d) = u.as_of {
+        println!("  as of {}, the last remittance", fmt_date(d));
+    }
+    println!();
+    if u.patterns.is_empty() {
+        println!(
+            "  {} every compared line was allowed at the expected rate.\n",
+            p.c("32", "●")
+        );
+    } else {
+        println!(
+            "  {} owed on {} lines in {} claims{}\n",
+            p.c("1;33", &fmt_money(s.owed)),
+            int(s.lines),
+            int(s.claims),
+            if s.monthly >= 1.0 {
+                format!(", {} a month still being lost", fmt_money(s.monthly))
+            } else {
+                String::new()
+            }
+        );
+    }
+    for pt in &u.patterns {
+        let since = pt
+            .since
+            .map(|d| format!(" · since {}", fmt_date(d)))
+            .unwrap_or_default();
+        let still = if pt.active {
+            p.c("33", " · still happening")
+        } else {
+            String::new()
+        };
+        println!("  {} {}", p.c("33", "$"), p.c("1", &pt.title));
+        println!(
+            "    {} · {} lines · {} claims{since}{still}",
+            fmt_money(pt.owed),
+            int(pt.lines),
+            int(pt.claims)
+        );
+        println!("    {}", pt.detail);
+        println!("    {} {}", p.c("36", "Fix:"), pt.action);
+        if let Some(d) = &pt.drift {
+            println!(
+                "    {}",
+                p.c("2", &format!("Detected as a fee-schedule change: {d}"))
+            );
+        }
+        println!();
+    }
+    let uncovered: Vec<&String> = {
+        let mut v: Vec<&String> = u
+            .coverage
+            .gaps
+            .iter()
+            .filter(|g| g.reason == "no_contract")
+            .map(|g| &g.payer)
+            .collect();
+        v.dedup();
+        v
+    };
+    if !u.coverage.payers.is_empty() && !uncovered.is_empty() {
+        println!(
+            "  {} no contract rates for {}: compared with {} usual rate",
+            p.c("2", "·"),
+            uncovered
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if uncovered.len() == 1 {
+                "its"
+            } else {
+                "each one's"
+            }
+        );
+    }
+    for name in &u.coverage.unmatched {
+        println!(
+            "  {} the fee schedule has rates for {name}, but no remittance is from them",
+            p.c("33", "!")
+        );
+    }
+    if s.not_compared_lines > 0 {
+        println!(
+            "  {} {} paid lines ({}) couldn't be compared: no contract rate, and the payer's own rate varies",
+            p.c("2", "·"),
+            int(s.not_compared_lines),
+            fmt_money(s.not_compared_allowed)
+        );
+    }
+    if s.above_lines > 0 {
+        println!(
+            "  {} {} lines were allowed above the contract ({} more): the fee schedule may be out of date",
+            p.c("2", "·"),
+            int(s.above_lines),
+            fmt_money(s.above_amount)
+        );
+    }
+    if u.claims.is_empty() {
+        println!();
+        return;
+    }
+    let show = if all {
+        u.claims.len()
+    } else {
+        u.claims.len().min(8)
+    };
+    println!(
+        "\n  {}",
+        p.c(
+            "1",
+            &if show < u.claims.len() {
+                format!("The {show} claims owed the most (--all for every one)")
+            } else {
+                "Underpaid claims".to_string()
+            }
+        )
+    );
+    for c in u.claims.iter().take(show) {
+        println!(
+            "    {}  {}  {}  paid {}  {}",
+            p.c("1", &c.pcn),
+            c.payer,
+            c.dos.map(|d| d.to_string()).unwrap_or_default(),
+            c.remit,
+            p.c(
+                "33",
+                &format!("{} short", payer_drift::detect::fmt_money_cents(c.owed))
+            )
+        );
+        for l in &c.lines {
+            let mods = if l.mods.is_empty() {
+                String::new()
+            } else {
+                format!("-{}", l.mods.replace(':', "-"))
+            };
+            println!("      {}{mods} ×{}: {}", l.code, l.units, l.why(&c.payer));
+        }
+    }
     println!();
 }
 
@@ -433,6 +628,47 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Cmd::Underpaid {
+            source,
+            contract,
+            all,
+            json,
+            csv,
+        } => {
+            let mut ds = load(&source)?;
+            if !contract.is_empty() {
+                if ds.synthetic {
+                    ds.contract.clear();
+                    ds.files.retain(|f| f.kind != "contract");
+                }
+                for f in ingest::list_files(&contract)? {
+                    let text = String::from_utf8_lossy(&std::fs::read(&f)?).into_owned();
+                    let name = f
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("contract.csv");
+                    match payer_drift::contract::parse(name, &text) {
+                        Ok(parsed) => ds.add_contract(name, text.len(), parsed),
+                        Err(e) => anyhow::bail!("{}: {e}", f.display()),
+                    }
+                }
+            }
+            let rep = report::build(&ds, &Config::default());
+            let u = &rep.underpaid;
+            if let Some(path) = &csv {
+                std::fs::write(path, underpay::lines_csv(u))?;
+                eprintln!(
+                    "  wrote {} underpaid lines to {}",
+                    u.summary.lines,
+                    path.display()
+                );
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(u)?);
+                return Ok(());
+            }
+            print_underpaid(u, all);
+        }
         Cmd::Check {
             claims,
             source,
@@ -549,8 +785,18 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
-        Cmd::Template { out, claims } => {
-            let (text, default, what) = if claims {
+        Cmd::Template {
+            out,
+            claims,
+            contract,
+        } => {
+            let (text, default, what) = if contract {
+                (
+                    payer_drift::contract::TEMPLATE,
+                    "fee-schedule-template.csv",
+                    "fee schedule",
+                )
+            } else if claims {
                 (
                     payer_drift::claims::TEMPLATE,
                     "claims-template.csv",
@@ -569,6 +815,25 @@ fn main() -> Result<()> {
         }
         Cmd::Demo {
             out,
+            contract: true,
+            ..
+        } => {
+            let out = if out == Path::new("demo-835") {
+                PathBuf::from("demo-fee-schedule.csv")
+            } else {
+                out
+            };
+            let text = synth::demo_contract_csv();
+            std::fs::write(&out, &text)?;
+            println!(
+                "wrote the demo practice's {} contracted rates to {}\n  check them with: payer-drift underpaid --demo --contract {}",
+                text.lines().count() - 1,
+                out.display(),
+                out.display()
+            );
+        }
+        Cmd::Demo {
+            out,
             csv: false,
             seed,
             ..
@@ -578,9 +843,14 @@ fn main() -> Result<()> {
             for f in &files {
                 std::fs::write(out.join(&f.name), &f.content)?;
             }
+            std::fs::write(
+                out.join(synth::DEMO_CONTRACT_FILE),
+                synth::demo_contract_csv(),
+            )?;
             println!(
-                "wrote {} synthetic 835 files to {}",
+                "wrote {} synthetic 835 files and the practice's fee schedule ({}) to {}",
                 files.len(),
+                synth::DEMO_CONTRACT_FILE,
                 out.display()
             );
         }

@@ -64,10 +64,12 @@ pub fn shell() -> &'static str {
         let template = crate::csv::TEMPLATE.replace("</", "");
         let claims_template = crate::claims::TEMPLATE.replace("</", "");
         let sample = CLAIMS_SAMPLE.replace("</", "");
+        let contract_template = crate::contract::TEMPLATE.replace("</", "");
+        let demo_contract = crate::synth::demo_contract_csv().replace("</", "");
         INDEX_HTML.replace(
             "<!--pd:template-->",
             &format!(
-                "<script type=\"text/csv\" id=\"pd-template\">\n{template}</script>\n<script type=\"application/json\" id=\"pd-columns\">{columns}</script>\n<script type=\"text/csv\" id=\"pd-claims-template\">\n{claims_template}</script>\n<script type=\"text/plain\" id=\"pd-claims-sample\">\n{sample}</script>"
+                "<script type=\"text/csv\" id=\"pd-template\">\n{template}</script>\n<script type=\"application/json\" id=\"pd-columns\">{columns}</script>\n<script type=\"text/csv\" id=\"pd-claims-template\">\n{claims_template}</script>\n<script type=\"text/plain\" id=\"pd-claims-sample\">\n{sample}</script>\n<script type=\"text/csv\" id=\"pd-contract-template\">\n{contract_template}</script>\n<script type=\"text/csv\" id=\"pd-demo-contract\">\n{demo_contract}</script>"
             ),
         )
     });

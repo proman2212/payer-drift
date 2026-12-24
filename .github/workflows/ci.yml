@@ -62,5 +62,9 @@ jobs:
         run: |
           ./target/release/payer-drift demo --csv --out demo-practice.csv
           node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv --expect-drifts 6
+      - name: Engine finds the demo's underpayments against its fee schedule
+        run: |
+          ./target/release/payer-drift demo --contract --out demo-fee-schedule.csv
+          node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv --expect-drifts 6 --expect-underpaid 3
       - name: Engine checks the demo's sample claims
         run: node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm --demo-claims examples/claims-sample.837

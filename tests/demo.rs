@@ -347,3 +347,179 @@ fn claim_check_reads_the_csv_template() {
     );
     assert!(res.claims.is_empty() && !res.files[0].warnings.is_empty());
 }
+
+fn underpaid(ds: &payer_drift::model::Dataset) -> payer_drift::underpay::Underpaid {
+    payer_drift::report::build(ds, &Config::default()).underpaid
+}
+
+#[test]
+fn underpayments_find_the_planted_patterns_on_every_seed() {
+    for seed in [835, 1, 2] {
+        let ds = demo_dataset(seed);
+        let u = underpaid(&ds);
+        let mut seen: Vec<(String, &str)> = u
+            .patterns
+            .iter()
+            .map(|p| (p.payer_id.clone(), p.cause))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("AURHP".to_string(), "rate"),
+                ("MRDN1".to_string(), "old_rate"),
+                ("SMMT7".to_string(), "units"),
+            ],
+            "seed {seed}: {:#?}",
+            u.patterns.iter().map(|p| &p.title).collect::<Vec<_>>()
+        );
+        assert_eq!(u.basis, "mixed", "Tidewater has no contract rates");
+        assert!(u.summary.usual_lines > 0 && u.summary.contract_lines > 0);
+        assert_eq!(u.summary.above_lines, 0);
+        // Tidewater has no fee schedule: its lines are gaps, mostly compared
+        // with its usual rate instead.
+        let tw: Vec<_> = u
+            .coverage
+            .gaps
+            .iter()
+            .filter(|g| g.payer_id == "TDWMC")
+            .collect();
+        assert!(!tw.is_empty() && tw.iter().all(|g| g.reason == "no_contract"));
+        assert!(tw.iter().map(|g| g.usual).sum::<usize>() == u.summary.usual_lines);
+        assert!(
+            u.coverage.gaps.iter().all(|g| g.payer_id == "TDWMC"),
+            "the contract covers every other payer's codes"
+        );
+        let pat = |c: &str| u.patterns.iter().find(|p| p.cause == c).unwrap();
+
+        // Meridian: the renewal's codes, every line from the renewal on.
+        let m = pat("old_rate");
+        assert_eq!(m.since, Some(planted::meridian_renewal()));
+        let mut codes = planted::MERIDIAN_RENEWAL_CODES.to_vec();
+        codes.sort();
+        assert_eq!(m.codes, codes);
+        assert!(m.first_dos >= Some(planted::meridian_renewal()));
+        let renewal: Vec<u32> = planted::MERIDIAN_RENEWAL_CODES
+            .iter()
+            .map(|c| ds.codes.get(c).unwrap())
+            .collect();
+        let meridian_since: std::collections::HashSet<(String, u32, Option<NaiveDate>)> = ds
+            .lines
+            .iter()
+            .filter(|l| {
+                ds.payers[l.payer as usize].key == "MRDN1"
+                    && renewal.contains(&l.code)
+                    && !l.denied
+                    && !l.secondary
+                    && l.allowed > 0.0
+                    && l.dos >= Some(planted::meridian_renewal())
+            })
+            .map(|l| (ds.claims[l.claim as usize].pcn.clone(), l.code, l.dos))
+            .collect();
+        assert_eq!(
+            m.lines,
+            meridian_since.len(),
+            "seed {seed}: every renewal line since July 1"
+        );
+
+        // Aurora: 99214 at the cut rate, against the contract, linked to the
+        // detected fee-schedule drift, and every paid line since the cut.
+        let a = pat("rate");
+        assert_eq!(a.codes, vec!["99214".to_string()]);
+        assert_eq!((a.expected_rate, a.paid_rate), (Some(163.75), Some(144.92)));
+        assert!(
+            a.drift
+                .as_deref()
+                .is_some_and(|d| d.starts_with("allowed-aurora"))
+        );
+        assert!(a.first_dos >= Some(planted::aurora_fee_cut()));
+        let code = ds.codes.get("99214").unwrap();
+        let paid_since: std::collections::HashSet<(String, Option<NaiveDate>)> = ds
+            .lines
+            .iter()
+            .filter(|l| {
+                ds.payers[l.payer as usize].key == "AURHP"
+                    && l.code == code
+                    && !l.denied
+                    && l.allowed > 0.0
+                    && l.dos >= Some(planted::aurora_fee_cut())
+            })
+            .map(|l| (ds.claims[l.claim as usize].pcn.clone(), l.dos))
+            .collect();
+        assert_eq!(a.lines, paid_since.len(), "seed {seed}");
+
+        // Summit: one unit short on each line, all through the data.
+        let s = pat("units");
+        assert!(s.lines >= 30, "seed {seed}: {} lines", s.lines);
+        assert!(s.first_dos < Some(NaiveDate::from_ymd_opt(2025, 7, 1).unwrap()));
+        let lines: Vec<_> = u
+            .claims
+            .iter()
+            .flat_map(|c| &c.lines)
+            .filter(|l| u.patterns[l.pattern].cause == "units")
+            .collect();
+        assert_eq!(lines.len(), s.lines);
+        assert!(lines.iter().all(|l| l.units_paid == Some(l.units - 1.0)));
+
+        // Nothing else: Tidewater, Northwind and Cobalt pay as agreed.
+        assert_eq!(u.summary.lines, m.lines + a.lines + s.lines);
+        assert!(
+            u.claims
+                .iter()
+                .all(|c| ["MRDN1", "AURHP", "SMMT7"].contains(&c.payer_id.as_str()))
+        );
+        let owed: f64 = u.claims.iter().map(|c| c.owed).sum();
+        assert!((owed - u.summary.owed).abs() < 0.05);
+    }
+}
+
+#[test]
+fn without_a_contract_underpayments_use_each_payers_usual_rate() {
+    let mut ds = demo_dataset(835);
+    ds.contract.clear();
+    ds.files.retain(|f| f.kind != "contract");
+    let u = underpaid(&ds);
+    assert_eq!(u.basis, "usual");
+    let mut seen: Vec<(&str, &str)> = u
+        .patterns
+        .iter()
+        .map(|p| (p.payer_id.as_str(), p.cause))
+        .collect();
+    seen.sort();
+    // Meridian's unloaded renewal can't be seen without the contract.
+    assert_eq!(seen, vec![("AURHP", "fee_cut"), ("SMMT7", "units")]);
+    let a = u.patterns.iter().find(|p| p.cause == "fee_cut").unwrap();
+    assert_eq!(a.expected_rate, Some(163.75), "the rate before the cut");
+    assert_eq!(a.since, Some(planted::aurora_fee_cut()));
+    assert!(a.drift.is_some());
+    // With no contract at all, only lines that couldn't be compared at all
+    // are gaps, not every payer for lacking a contract.
+    assert!(
+        u.coverage
+            .gaps
+            .iter()
+            .all(|g| g.reason == "no_contract" && g.usual == 0)
+    );
+    assert_eq!(
+        u.coverage.gaps.iter().map(|g| g.lines).sum::<usize>(),
+        u.summary.not_compared_lines
+    );
+}
+
+#[test]
+fn fee_schedules_are_recognized_and_kept_apart_from_claims() {
+    let mut ds = payer_drift::model::Dataset::new("t");
+    let text = payer_drift::synth::demo_contract_csv();
+    let got = payer_drift::ingest::add_text(&mut ds, "fees.csv", &text);
+    assert_eq!(got, Some(payer_drift::ingest::Format::Contract));
+    assert_eq!(ds.contract.len(), payer_drift::synth::demo_contract().len());
+    assert!(ds.lines.is_empty());
+    assert_eq!(ds.files[0].kind, "contract");
+    // Dropped on the claim check, it is pointed elsewhere.
+    let err = payer_drift::claims::read(&text).unwrap_err();
+    assert!(err.contains("fee schedule"), "{err}");
+    // The template reads too.
+    let mut ds = payer_drift::model::Dataset::new("t");
+    payer_drift::ingest::add_text(&mut ds, "t.csv", payer_drift::contract::TEMPLATE);
+    assert_eq!(ds.contract.len(), 5);
+}

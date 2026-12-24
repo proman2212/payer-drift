@@ -37,11 +37,11 @@ From the included synthetic demo practice (fictional payers, generated data):
 | | Alert | Impact |
 |---|---|---|
 | 🔴 | **Cobalt Life & Health** began denying **73721** with **CO-197** on October 7, 2026 | $2,444 / month |
-| 🔴 | **Meridian Mutual** began denying **97110** with **CO-97** on March 3, 2026 | $2,283 / month |
-| 🔴 | **Summit Shield** was denying claims with **CO-16** from September 22 until October 27, 2026 | $6,174 lost, resolved |
+| 🔴 | **Meridian Mutual** began denying **97110** with **CO-97** on March 3, 2026 | $2,253 / month |
+| 🔴 | **Summit Shield** was denying claims with **CO-16** from September 22 until October 27, 2026 | $6,111 lost, resolved |
 | 🟠 | **Northwind Health** began paying **20 days slower** on October 28, 2026 | $16.2K held in A/R |
-| 🟡 | **Aurora Health Partners** cut the allowed amount for **99214** by **11.6%** on July 1, 2026 | $467 / month |
-| 🟢 | **Tidewater Medicaid Plan** stopped denying **97530** with **CO-151** on July 10, 2026 | $136 / month recovered |
+| 🟡 | **Aurora Health Partners** cut the allowed amount for **99214** by **11.5%** on July 1, 2026 | $463 / month |
+| 🟢 | **Tidewater Medicaid Plan** stopped denying **97530** with **CO-151** on July 10, 2026 | $134 / month recovered |
 
 All six planted changes are found close to their true dates, with no false alarms, across every seed in the test suite.
 
@@ -122,7 +122,7 @@ Rules and drifts describe the past. The claim check uses them on the claims you 
 | **Unknown payer** | No remittances from that payer yet | *Review* |
 | **Good to know** | A fee cut or slower payment that won't deny the claim but changes what to expect | Shown, not counted |
 
-Each claim gets a verdict and an estimate of the payment at risk: the payer's recent paid amount per unit for each code, times the units, times the rule's denial rate. The demo's next batch, 23 claims dated the week after its last remittance, comes back with **6 likely denied, 1 at risk, 2 to review and 14 clear, with $602 of about $3,425 at risk**.
+Each claim gets a verdict and an estimate of the payment at risk: the contracted rate for each code when a fee schedule is loaded (otherwise the payer's recent allowed amount per unit), times the units, times the rule's denial rate. The demo's next batch, 23 claims dated the week after its last remittance, comes back with **6 likely denied, 1 at risk, 2 to review and 14 clear, with $604 of about $3,464 at risk**.
 
 - **What to fix first** lists each problem once across every claim it touches, worst first, with the fix and the dollars, so one change to a billing template clears several claims.
 - **Check one claim** is a form for a single claim: pick the payer, type the codes, modifiers and units, and the verdict updates as you type. Change 97110 ×4 to ×3 for Northwind and it turns *Clear*.
@@ -130,9 +130,38 @@ Each claim gets a verdict and an estimate of the payment at risk: the payer's re
 - *Copy fix list* gives the billing team a plain-text list to work through; *Export CSV* gives one row per finding.
 - In the terminal, `payer-drift check claims.837 --data ./remits` prints the same verdicts, and `--strict` exits with status 1 when any claim is likely denied or at risk, so a billing export can be checked before it is submitted.
 
-<img src="docs/check-light.webp" alt="Claim check results in light mode: 7 of 23 claims to fix before sending, $602 at risk, what to fix first grouped by cause, and a claim opened to show the Cobalt Life and Health prior authorization rule and its fix" width="100%">
+<img src="docs/check-light.webp" alt="Claim check results in light mode: 7 of 23 claims to fix before sending, $604 at risk, what to fix first grouped by cause, and a claim opened to show the Cobalt Life and Health prior authorization rule and its fix" width="100%">
 
 Only the payer, claim number, frequency code, dates and service lines are read from an 837. Patient and subscriber names, member IDs, addresses and diagnoses are skipped, and nothing is stored: the claims are checked and forgotten. Try it with [`examples/claims-sample.837`](examples/claims-sample.837) (the demo batch) or the claims CSV template, [`examples/claims-template.csv`](examples/claims-template.csv).
+
+## Underpayments
+
+<img src="docs/underpaid-dark.webp" alt="Underpayments page: $10.6K underpaid on 845 claims, $4,369 still inside the appeal window, $1,456 a month still being lost and 87% of paid lines held to the contract, then Meridian Mutual still paying its old rates for five therapy codes, code by code, with the fix" width="100%">
+
+A denial is easy to see. A claim paid $18 short is not. The underpayment check holds every paid line to the amount it should have been allowed, and groups the shortfalls by cause, so one request to the payer recovers every claim it touched:
+
+- **Against your contract.** Add your fee schedule (a CSV of payer, procedure code, modifiers, rate per unit and the dates each rate applies) and each line is held to the contracted rate for its date of service, times the units billed, never more than the charge. Pricing modifiers (26, TC, 50, 52 and so on) take their own rate.
+- **Against the payer's usual rate.** For a payer with no fee schedule, the payer's own rate for the code is the benchmark when it's steady: at least 20 lines, 60% of them within 1% of one amount. After a detected fee cut, the rate before it.
+
+A line is short when it's at least $1 and 1% below a contract rate, or 5% below a usual rate. Denials, secondary payments and lines with nothing allowed are left out, and the payer's latest decision on each line is the one compared, so a corrected claim replaces the first payment.
+
+| Cause | What it means | In the demo |
+|---|---|---|
+| **Old contract rates** | Your contract changed the rates, and the payer still pays the ones before | Meridian Mutual never loaded the 2026 renewal's 5% therapy raise: $4,116 on 612 claims since July 1, 2026 |
+| **Units cut** | Allowed for fewer units than billed | Summit Shield pays one unit short on about 1 in 23 multi-unit therapy lines: $3,887 on 95 claims |
+| **Wrong rate** | The payer pays a code at one amount, not the contracted rate | Aurora Health Partners pays 99214 at $144.92, not the contracted $163.75: $2,599 on 138 claims since July 1, 2026, linked to the fee cut it detected |
+| **Reduction** | A multiple-procedure reduction (CARC 59) | |
+| **Fee cut** | No contract rate, and the payer's rate fell from its usual amount | Without the fee schedule, Aurora's cut is found this way instead |
+
+The demo practice comes with its fee schedule (`payer-drift demo --contract` writes it out). Tidewater Medicaid Plan has no rates in it, so its lines are held to its usual rate, and it pays as expected. In all, **$10,602 short on 845 claims, $1,456 a month still being lost**, and nothing flagged that wasn't planted.
+
+- **Each pattern** shows what was paid against what was expected, code by code, how much is still inside the appeal window (the worklist's window for that payer), and the run rate while it's still happening.
+- **Export for the payer** writes every underpaid line (claim numbers, date of service, units, allowed, expected, the difference and the rate it was held to) as the list to attach to a reprocessing request, and **Copy request letter** writes the request.
+- **Underpaid claims** filter by appeal window, payer and pattern, and each opens to its lines with the contract row behind every expected amount.
+- **What was compared** shows how many lines were held to the contract, to a usual rate or not compared, the codes your fee schedule misses, rows that match no payer, and lines allowed *above* the contract (a sign the fee schedule is out of date).
+- In the terminal, `payer-drift underpaid --data ./remits --contract fees.csv` prints the same, and `--csv FILE` writes every line.
+
+<img src="docs/underpaid-light.webp" alt="Underpaid claims in light mode, filtered to Summit Shield's units pattern: one claim opened to show each line's expected allowed amount, what was allowed and the contract row it was held to" width="100%">
 
 ## Quick start
 
@@ -154,12 +183,13 @@ Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practic
 
 ## Use your own data
 
-Payer Drift reads two kinds of file, and you can mix them:
+Payer Drift reads three kinds of file, and you can mix them:
 
 | You have | Use |
 |---|---|
 | **835 / ERA files** from your clearinghouse or payer portals | Any of `.835 .edi .era .x12 .txt .dat`, one file or thousands, nested folders are fine |
 | **No 835s**, but your billing system can export payment detail | The **CSV template**: one row per service line ([`examples/template.csv`](examples/template.csv)) |
+| **Your fee schedule**, the rates in your payer contracts | The **fee schedule CSV**: one row per payer, code and rate period ([`examples/contract-template.csv`](examples/contract-template.csv)) |
 
 Claims you are about to send (837s, or the [claims CSV template](examples/claims-template.csv)) aren't learned from: drop them on the **Check claims** page instead.
 
@@ -169,7 +199,7 @@ There are three ways to load them:
 
 1. **In the browser, nothing installed.** Open the [live demo](https://proman2212.github.io/payer-drift/), go to **Data & method** and drop your files or a folder. The engine runs inside the tab as WebAssembly: the files are read on your device and never uploaded. Reload the page to clear them.
 2. **On your computer.** `cargo run --release -- serve --data ./remits` (a folder of 835s, a CSV, or both), or start with `--demo` and drop files on the Data page. They go only to the local server on `127.0.0.1`.
-3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, `payer-drift rules --data payments.csv` the denial rules with their fixes, and `payer-drift check claims.837 --data payments.csv` checks claims before you send them.
+3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, `payer-drift rules --data payments.csv` the denial rules with their fixes, `payer-drift underpaid --data payments.csv --contract fees.csv` the underpayments, and `payer-drift check claims.837 --data payments.csv` checks claims before you send them.
 
 Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better. With less, the dashboard shows what it has read and says it is still learning rather than guessing.
 
@@ -200,6 +230,23 @@ You rarely need to rename anything. Column order doesn't matter, and common expo
 
 Already have 835s and want a spreadsheet? `payer-drift convert --data ./remits` writes them out in this template, one row per service line.
 
+### The fee schedule
+
+Download it from the Underpayments or Data page, run `payer-drift template --contract`, or copy [`examples/contract-template.csv`](examples/contract-template.csv). Drop it with your remittances, or on its own once they're loaded.
+
+| Column | Needed | Example | What it's for |
+|---|---|---|---|
+| `payer_name` | **Required**, or `payer_id` | `Meridian Mutual` | Matched to the payers in your remittances by ID, then by name. |
+| `payer_id` | Optional | `MRDN1` | The payer ID on the 835. |
+| `procedure_code` | **Required** | `97110` | CPT or HCPCS. |
+| `modifiers` | Optional | `26` | Only modifiers that change the price count: 26, TC, 50, 52, 53, 62, 73, 74, 80, 81, 82, AS, CQ and CO. Blank is the global rate. |
+| `rate` | **Required** | `37.17` | Allowed amount per unit. |
+| `effective_from` | Recommended | `2026-07-01` | First date of service the rate applies to. |
+| `effective_to` | Optional | `2027-06-30` | Last date of service. Blank while the rate is current. |
+| `notes` | Optional | `2026 renewal` | For your reference. |
+
+When a rate changes, add a row with the date it starts. Headers such as `CPT`, `HCPCS`, `Contract Rate`, `Allowed`, `Fee Schedule`, `Start Date` and `End Date` are recognized, and a schedule added later replaces matching rows of an earlier one.
+
 ### Without a server
 
 ```bash
@@ -213,6 +260,12 @@ payer-drift rules --data ./remits
 ```
 
 Prints each payer's denial rules with the evidence and the fix (`--json` too).
+
+```bash
+payer-drift underpaid --data ./remits --contract fees.csv --csv underpaid.csv
+```
+
+Prints the underpayments by cause with the claims owed the most (`--all` for every claim, `--json` too), and writes every underpaid line to a CSV for the payer.
 
 ```bash
 payer-drift check outgoing.837 --data ./remits --strict
@@ -284,14 +337,15 @@ Claim numbers and payer claim numbers do appear in the evidence tables, since th
 
 ## The dashboard
 
-- **Overview**: revenue at risk each month and where it comes from, the denials waiting to be worked, active and resolved drifts, a timeline of every onset by payer, and a feed you can filter by status, payer or free text.
+- **Overview**: revenue at risk each month and where it comes from, the denials waiting to be worked and the underpayments to recover, active and resolved drifts, a timeline of every onset by payer, and a feed you can filter by status, payer or free text.
 - **Drift detail**: the full explanation above, with *Acknowledge* (remembered in your browser), *Copy brief* for an email or ticket, and *CSV* of affected claims.
 - **Worklist**: every denial with its cause, team, deadline, likely recovery and outcome, and a panel to work it (above).
 - **Rules**: why each payer denies, with the evidence, the fix, payments at stake and links to the matching denials (above).
+- **Underpayments**: paid lines held to your contract or the payer's usual rate, grouped by cause, with the claims to send back and the request to send with them (above).
 - **Check claims**: drop an 837 or a claims CSV, or type one claim, and see which lines will be denied, why, the payment at risk and the fix (above).
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
-- **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, adjustment reasons then and now, and the payer's denial rules.
-- **Data & method**: drop files or a whole folder, download the CSV template with its column guide, the files loaded with any reading notes, and the method in plain language.
+- **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, adjustment reasons then and now, the payer's denial rules and its underpayments.
+- **Data & method**: drop files or a whole folder, download the CSV and fee schedule templates, the files loaded with any reading notes, and the method in plain language.
 
 Dark and light themes that follow your system (press `t` to switch), a command palette (`⌘K` / `Ctrl K`) that also finds claims by number, `/` to search, `j` / `k` to move through alerts and denials (`Enter` opens one, `x` selects it, `Esc` closes), keyboard-navigable charts, and layouts from phone to ultrawide. It respects reduced motion, high-contrast mode and printing.
 
@@ -301,20 +355,21 @@ Dark and light themes that follow your system (press `t` to switch), a command p
 payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835] [--worklist FILE | --no-save]
 payer-drift scan    [--data PATH ...] [--demo] [--json]
 payer-drift rules   [--data PATH ...] [--demo] [--json]   # why each payer denies, and the fix
+payer-drift underpaid [--data PATH ...] [--contract FILE ...] [--all] [--json] [--csv FILE]  # paid below the contract
 payer-drift check   [CLAIMS ...] [--data PATH ...] [--all] [--json] [--strict]  # claims to send, before you send them
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
-payer-drift demo    [--out demo-835] [--csv | --claims]  # the synthetic practice as .835 files or one CSV, or its next batch as an 837
+payer-drift demo    [--out demo-835] [--csv | --claims | --contract]  # the synthetic practice as .835 files or one CSV, its next batch as an 837, or its fee schedule
 payer-drift convert --data PATH [--out remittance-lines.csv]  # 835s to the CSV template
-payer-drift template [--out payer-drift-template.csv] [--claims]  # the template with example rows (--claims: claims to check)
+payer-drift template [--out payer-drift-template.csv] [--claims | --contract]  # a template with example rows: remittances, claims to check or a fee schedule
 ```
 
-`--data` takes files or folders, 835s and CSVs alike, and can be repeated. `check` takes the claims to check as arguments (837P, 837I or claims CSVs); without any, it checks the demo practice's next batch.
+`--data` takes files or folders, 835s, CSVs and fee schedules alike, and can be repeated. `underpaid --contract` adds fee schedules (with the demo, in place of its own). `check` takes the claims to check as arguments (837P, 837I or claims CSVs); without any, it checks the demo practice's next batch.
 
 Without `--data`, commands use the synthetic demo practice.
 
 `serve` saves the worklist to `payer-drift-worklist.json` in the current folder once your own files are loaded. `--worklist FILE` saves somewhere else (for the demo too), and `--no-save` keeps it in the browser only.
 
-The server also exposes `GET /api/report` (the full report as JSON, worklist and rules included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `POST /api/check` (claims to check, as JSON `[{"name": "FILE", "text": "..."}]`), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
+The server also exposes `GET /api/report` (the full report as JSON, worklist, rules and underpayments included), `POST /api/ingest?name=FILE` (raw 835, CSV or fee schedule body), `POST /api/check` (claims to check, as JSON `[{"name": "FILE", "text": "..."}]`), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
 
 ## Project layout
 
@@ -323,13 +378,15 @@ src/
   x12.rs       X12 tokenizer: ISA delimiter detection, segments, components
   era.rs       835 parser into remittances, claims, services and adjustments
   csv.rs       CSV template: column guide, header aliases, parser and 835-to-CSV writer
-  ingest.rs    File discovery and format sniffing (835 or CSV)
+  ingest.rs    File discovery and format sniffing (835, CSV or fee schedule)
   model.rs     Normalized dataset: interned payers and codes, one row per service line
   stats.rs     Change-point math: Bernoulli and Gaussian splits, segmentation, p-values
   detect.rs    Drift detection, episodes, rollup, sizing, explanations
   report.rs    Payer profiles, KPIs and the JSON report the UI renders
   worklist.rs  Denials to work: causes, outcomes from later remittances, recovery estimates
   rules.rs     Rule mining: why each payer denies, with evidence and the fix
+  contract.rs  Fee schedules: reader, header aliases, payer matching and rate lookup by date and modifier
+  underpay.rs  Underpayments: each paid line against the contract or the payer's usual rate, grouped by cause
   claims.rs    Claims to send: 837P/837I and claims CSV reader, 837 writer for the demo
   check.rs     Claim check: each line against rules, drifts, history and fee schedules
   workstate.rs Saved statuses, assignees, notes and appeal windows
@@ -340,7 +397,7 @@ src/
 wasm/          The engine as a WebAssembly module for the browser (no JS glue, C ABI)
 ui/            Dashboard: vanilla JS and CSS, no build step, embedded at compile time
 tests/         End-to-end detection tests against the planted changes
-examples/      The CSV templates, one sample 835 and the demo's sample 837 batch
+examples/      The CSV and fee schedule templates, one sample 835 and the demo's sample 837 batch
 scripts/       Static site build and a Node smoke test for the WebAssembly engine
 docs/          The live demo (index.html and engine.wasm) and screenshots
 ```
@@ -355,7 +412,7 @@ cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, that rule mining finds the five planted payer rules with their exact conditions and nothing else, and that the claim check flags every planted problem in the sample 837 batch (each rule, the duplicate, the resend, the new code and the unknown payer) and clears the corrected claim.
+The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, that rule mining finds the five planted payer rules with their exact conditions and nothing else, that the underpayment check finds the three planted underpayments (against the fee schedule, and against usual rates without it), every Meridian and Aurora line paid at the wrong rate, and nothing else, and that the claim check flags every planted problem in the sample 837 batch (each rule, the duplicate, the resend, the new code and the unknown payer) and clears the corrected claim.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 

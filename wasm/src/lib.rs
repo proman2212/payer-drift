@@ -86,8 +86,9 @@ pub extern "C" fn pd_demo() -> usize {
     })
 }
 
-/// Read one file. Returns 1 for an 835, 2 for a template CSV and 0 when
-/// nothing could be read (the reason is in the report's warnings).
+/// Read one file. Returns 1 for an 835, 2 for a template CSV, 3 for a fee
+/// schedule and 0 when nothing could be read (the reason is in the report's
+/// warnings).
 ///
 /// # Safety
 /// Both pointer and length pairs must describe initialized buffers from
@@ -107,6 +108,7 @@ pub unsafe extern "C" fn pd_add(
         match ingest::add_text(&mut e.ds, &name, &text) {
             Some(Format::X12) => 1,
             Some(Format::Csv) => 2,
+            Some(Format::Contract) => 3,
             None => 0,
         }
     })

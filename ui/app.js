@@ -201,6 +201,7 @@ const store = {
 
 const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null, rule: null });
 const rulesDefaults = () => ({ payer: "all", cat: "all", q: "", sort: "monthly" });
+const upDefaults = () => ({ view: "open", payer: "all", q: "", pattern: null, open: new Set(), shown: 50 });
 const checkDefaults = () => ({ result: null, view: "todo", payer: "all", q: "", group: null, open: new Set(), shown: 60, autoTried: false, quick: null, quickResult: null });
 
 const state = {
@@ -224,6 +225,8 @@ const state = {
   rules: rulesDefaults(),
   // claim check: the last batch checked and the one-claim form
   check: checkDefaults(),
+  // underpayments: claim filters
+  up: upDefaults(),
 };
 
 const app = document.getElementById("app");
@@ -292,6 +295,7 @@ function parseRoute() {
   if (name === "worklist") return { name: "worklist", key: id };
   if (name === "rules") return { name: "rules", id };
   if (name === "check") return { name: "check" };
+  if (name === "underpaid") return { name: "underpaid", id };
   return { name: "overview" };
 }
 
@@ -332,6 +336,7 @@ function topbar(route) {
         { class: "nav", "aria-label": "Primary" },
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
         link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
+        link("#/underpaid", "Underpaid", route.name === "underpaid"),
         link("#/rules", "Rules", route.name === "rules"),
         link("#/check", el("span", {}, "Check", el("span", { class: "nav-long" }, " claims")), route.name === "check"),
         link("#/payers", "Payers", route.name === "payers" || route.name === "payer"),
@@ -881,6 +886,8 @@ function overview(route) {
 
   const strip = worklistStrip();
   if (strip) page.appendChild(strip);
+  const upStrip = underpaidStrip();
+  if (upStrip) page.appendChild(upStrip);
 
   // section header + filters
   const counts = {
@@ -1114,6 +1121,8 @@ function renderDetail(first) {
   if (ruleLink) card.appendChild(ruleLink);
   const wlLink = driftWorklistLink(d);
   if (wlLink) card.appendChild(wlLink);
+  const upLink = driftUnderpaidLink(d);
+  if (upLink) card.appendChild(upLink);
 
   // evidence
   if (d.examples.length) {
@@ -1427,7 +1436,7 @@ function payerPage(id) {
       ...mine.map((d) => el("button", { type: "button", class: "mini-drift", onclick: () => go(`#/drift/${encodeURIComponent(d.id)}`) }, el("span", { style: { marginTop: "2px" } }, badge(d.severity)), el("span", {}, el("div", { class: "t" }, d.headline), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${moveText(d)} · ${impactText(d)}`)))),
     ),
   );
-  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard, payerRulesCard(p))));
+  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard, payerRulesCard(p), payerUnderpaidCard(p))));
   requestAnimationFrame(() => lineChart(paidHost, { points: p.weekly.map((w) => ({ t: w.t, v: w.paid, n: w.lines })), metric: "money", height: 220, label: "Weekly payments" }));
   return page;
 }
@@ -1458,7 +1467,7 @@ function dataPage() {
 
   // Intake: drop zone and the two accepted formats.
   const progress = el("i", {});
-  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV, and your fee schedule · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
   const ui = { status, progress, dz: null };
   const pick = (folder) => {
     const input = el("input", { type: "file", multiple: true, style: { display: "none" }, onchange: (e) => { addFiles([...e.target.files], ui, folder); input.remove(); } });
@@ -1505,6 +1514,12 @@ function dataPage() {
         "No 835s? Export payment detail from your billing system, one row per service line, and match these column names. Common export headers are recognized too.",
         el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadTemplate }, icon("download", "i sm"), "Download template"), el("button", { class: "btn ghost", type: "button", onclick: copyHeader }, icon("copy", "i sm"), "Copy header row")),
       ),
+      tile(
+        "dollar",
+        "Fee schedule",
+        "Your contracted rates per payer and code, with the dates they apply. Add it with your remittances to find claims paid below the contract.",
+        el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadContractTemplate }, icon("download", "i sm"), "Download template"), el("a", { class: "btn ghost", href: "#/underpaid" }, "Underpayments", icon("arrowRight", "i sm"))),
+      ),
       el("p", { class: "history-hint" }, icon("clock", "i xs"), "About 6 months of history gives a usable baseline; 12 months or more is better."),
     ),
   );
@@ -1545,7 +1560,9 @@ function dataPage() {
 
   // Files learned from, and the method.
   const fileRows = r.files.slice(0, state.filesShown).map((f) =>
-    el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name)), el("td", {}, f.payer || "—"), el("td", {}, fmtDate(f.payment_date)), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, fmtMoney(f.paid, { cents: true })), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK"))),
+    f.kind === "contract"
+      ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Fee schedule")), el("td", {}, f.payer || "—"), el("td", {}, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, plural(f.lines, "rate")), el("td", { class: "num" }, el("a", { href: "#/underpaid" }, "Compare")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
+      : el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name)), el("td", {}, f.payer || "—"), el("td", {}, fmtDate(f.payment_date)), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, fmtMoney(f.paid, { cents: true })), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK"))),
   );
   const filesCard = el(
     "section",
@@ -1628,6 +1645,22 @@ async function addFiles(files, ui, fromFolder) {
 
 const nextFrame = () => new Promise((res) => requestAnimationFrame(() => setTimeout(res, 0)));
 
+// A fee schedule added to data already loaded: keep the worklist and filters.
+function showContractAdded(report, read) {
+  state.report = report;
+  state.check = checkDefaults();
+  state.up = upDefaults();
+  wlCache = null;
+  upCache = null;
+  const rates = report.underpaid?.coverage.rates || 0;
+  toast(`Fee schedule${read === 1 ? "" : "s"} added · ${plural(rates, "contracted rate")} now compared`);
+  if (parseRoute().name === "underpaid") render();
+  else go("#/underpaid");
+}
+
+const unreadable = (files, failed, w) =>
+  `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s, a remittance CSV or a fee schedule${w ? `: ${w}` : "."}`;
+
 function showLearned(report, read, failed) {
   state.report = report;
   resetWorklist();
@@ -1642,27 +1675,38 @@ function showLearned(report, read, failed) {
 }
 
 async function ingestServer(files, ui) {
-  let ok = 0, failed = 0, lastWarning = "";
+  let remits = 0, contracts = 0, failed = 0, lastWarning = "";
+  const own = !state.report.meta.synthetic;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
     try {
       const res = await fetch(`api/ingest?name=${encodeURIComponent(f.name)}&rebuild=${i === files.length - 1 ? 1 : 0}`, { method: "POST", headers: { "content-type": "text/plain" }, body: await f.text() });
       const body = await res.json();
-      if (res.ok && body.ok) ok++;
-      else { failed++; lastWarning = body.warnings?.[0] || ""; }
+      if (res.ok && body.ok) {
+        if (body.format === "contract") contracts++;
+        else remits++;
+      } else {
+        failed++;
+        lastWarning = body.warnings?.[0] || "";
+      }
     } catch {
       failed++;
     }
     ui.progress.style.width = `${((i + 1) / files.length) * 100}%`;
   }
   const report = await loadReport();
-  if (!ok) {
-    const w = report.warnings[report.warnings.length - 1] || lastWarning;
-    ui.status.textContent = `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s or a template CSV${w ? `: ${w}` : "."}`;
+  if (!own && !remits && (contracts || /fee schedule/.test(lastWarning))) {
+    // The server holds fee schedules sent over the demo until remittances come.
+    ui.status.textContent = NEEDS_REMITTANCES;
     return;
   }
-  showLearned(report, ok, failed);
+  if (!remits && !contracts) {
+    ui.status.textContent = unreadable(files, failed, report.warnings[report.warnings.length - 1] || lastWarning);
+    return;
+  }
+  if (!remits) showContractAdded(report, contracts);
+  else showLearned(report, remits + contracts, failed);
 }
 
 const ENGINE_URL = "engine.wasm";
@@ -1758,12 +1802,14 @@ async function ingestLocal(files, ui) {
     engineDemo = false;
   }
   const total = files.reduce((a, f) => a + f.size, 0) || 1;
-  let ok = 0, failed = 0, done = 0;
+  let remits = 0, contracts = 0, failed = 0, done = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
     try {
-      if (eng.add(f.name, new Uint8Array(await f.arrayBuffer()))) ok++;
+      const kind = eng.add(f.name, new Uint8Array(await f.arrayBuffer()));
+      if (kind === 3) contracts++;
+      else if (kind) remits++;
       else failed++;
     } catch (err) {
       // A trap leaves the module unusable: start fresh next time.
@@ -1788,17 +1834,21 @@ async function ingestLocal(files, ui) {
     return;
   }
   ui.progress.style.width = "100%";
-  if (!ok) {
+  if (!remits && (!contracts || !state.local)) {
     const w = report.warnings[report.warnings.length - 1];
-    ui.status.textContent = `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s or a template CSV${w ? `: ${w.replace(/^[^:]+:\s*/, "")}` : "."}`;
+    ui.status.textContent = contracts ? NEEDS_REMITTANCES : unreadable(files, failed, w && w.replace(/^[^:]+:\s*/, ""));
     if (!state.local) {
       eng.reset();
       engineDemo = false;
     }
     return;
   }
+  if (!remits) {
+    showContractAdded(report, contracts);
+    return;
+  }
   state.local = true;
-  showLearned(report, ok, failed);
+  showLearned(report, remits + contracts, failed);
 }
 
 async function restoreDemo() {
@@ -1999,6 +2049,7 @@ function resetWorklist() {
   state.wl = wlDefaults();
   state.rules = rulesDefaults();
   state.check = checkDefaults();
+  state.up = upDefaults();
   wlCache = null;
   work.load().then(() => {
     wlCache = null;
@@ -3173,6 +3224,717 @@ function driftRuleLink(d) {
   );
 }
 
+/* ========================================================= underpayments */
+
+let upRefs = null;
+let upCache = null;
+
+const UP_CAUSE = {
+  rate: { label: "Wrong rate", icon: "dollar" },
+  old_rate: { label: "Old contract rates", icon: "clock" },
+  units: { label: "Units cut", icon: "grid" },
+  reduction: { label: "Reduction", icon: "down" },
+  fee_cut: { label: "Fee cut", icon: "down" },
+  other: { label: "Other rates", icon: "info" },
+};
+const UP_VIEWS = { open: "Recoverable", past: "Past window", all: "All" };
+const NEEDS_REMITTANCES = "A fee schedule is compared with your own remittances: add it together with your 835s or remittance CSV, or add those on the Data page first.";
+
+const underpaid = () => state.report.underpaid || null;
+const upPatterns = () => underpaid()?.patterns || [];
+const upUrl = (p) => `#/underpaid/${encodeURIComponent(p.id)}`;
+const payerName = (id) => payerById(id)?.name || id;
+const upCause = (l) => {
+  const c = underpaid().patterns[l.pattern]?.cause;
+  return c === "other" ? "rate" : c;
+};
+const cents = (v) => fmtMoney(v, { cents: true });
+
+// Days left to ask the payer to reprocess, counted from the remittance with
+// the appeal window set on the worklist.
+const upLeft = (c) => Math.round((toMs(c.remit) + appealDays(c.payer_id) * DAY - wlAsOf()) / DAY);
+
+function upRows() {
+  const u = underpaid();
+  if (!u) return [];
+  const key = `${wlAsOf()}|${work.data.settings.appeal_days}|${JSON.stringify(work.data.settings.payer_days)}`;
+  if (upCache?.u === u && upCache.key === key) return upCache.rows;
+  const rows = u.claims.map((c) => ({ c, left: upLeft(c), pats: [...new Set(c.lines.map((l) => l.pattern))] }));
+  upCache = { u, key, rows };
+  return rows;
+}
+
+// One sentence per line: the rate it was held to, where that came from, and
+// what the payer allowed.
+function upWhy(c, l) {
+  const u = underpaid();
+  const payer = payerName(c.payer_id);
+  const file = u.coverage.files.length === 1 ? u.coverage.files[0] : "the fee schedule";
+  const src =
+    l.basis === "contract"
+      ? `Contract: ${cents(l.rate)} per unit${l.from ? ` from ${fmtDate(l.from, "long")}` : ""}${l.row ? ` (${file}, row ${l.row})` : ""}`
+      : l.cut_on
+        ? `${payer}’s rate before ${fmtDate(l.cut_on, "long")}: ${cents(l.rate)} per unit`
+        : `${payer}’s usual rate: ${cents(l.rate)} per unit`;
+  const cause = upCause(l);
+  const what =
+    l.units_paid != null
+      ? `Allowed ${cents(l.allowed)} for ${fmtInt(l.units_paid)} of ${fmtInt(l.units)} units`
+      : cause === "old_rate"
+        ? `Allowed ${cents(l.allowed / l.units)} per unit, the rate before ${fmtDate(l.from, "long")}`
+        : cause === "reduction"
+          ? `Allowed ${cents(l.allowed)} after a multiple-procedure reduction`
+          : `Allowed ${cents(l.allowed / l.units)} per unit`;
+  return `${src}. ${what}.`;
+}
+
+// What one pattern adds up to, code by code, and how much is still inside
+// the appeal window.
+function upStats(i) {
+  const codes = new Map();
+  let open = 0, openClaims = 0;
+  const rows = upRows().filter((r) => r.pats.includes(i));
+  for (const r of rows) {
+    let owed = 0;
+    for (const l of r.c.lines) {
+      if (l.pattern !== i) continue;
+      owed += l.short;
+      const k = codes.get(l.code) || { code: l.code, lines: 0, expected: 0, allowed: 0, units: 0, paidUnits: 0, short: 0, rates: new Map(), paid: new Map() };
+      const paidUnits = l.units_paid ?? l.units;
+      k.lines++;
+      k.expected += l.expected;
+      k.allowed += l.allowed;
+      k.units += l.units;
+      k.paidUnits += paidUnits;
+      k.short += l.short;
+      const tally = (m, v) => m.set(v, (m.get(v) || 0) + 1);
+      tally(k.rates, l.rate.toFixed(2));
+      if (paidUnits > 0) tally(k.paid, (l.allowed / paidUnits).toFixed(2));
+      codes.set(l.code, k);
+    }
+    if (r.left >= 0) {
+      open += owed;
+      openClaims++;
+    }
+  }
+  const mode = (m) => Number([...m.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 0);
+  return {
+    rows,
+    open,
+    openClaims,
+    codes: [...codes.values()].map((k) => ({ ...k, rate: mode(k.rates), paidRate: mode(k.paid) })).sort((a, b) => b.short - a.short),
+  };
+}
+
+function underpaidPage(route) {
+  const r = state.report;
+  const u = underpaid();
+  const page = el("main", { class: "page", id: "main" });
+  const headActions = el("div", { class: "btn-row" });
+  const s = u?.summary;
+  const basisLine = !u
+    ? ""
+    : {
+        contract: `${plural(s.compared_lines, "paid line")} compared with your contracted rates`,
+        mixed: `${plural(s.compared_lines, "paid line")} compared: ${fmtInt(s.contract_lines)} with your contract, ${fmtInt(s.usual_lines)} with the payer’s usual rate`,
+        usual: `${plural(s.compared_lines, "paid line")} compared with each payer’s usual rate · add your fee schedule to compare with your contract`,
+        none: "No paid lines to compare yet",
+      }[u.basis];
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("dollar", "i sm"), "Underpayments"),
+        el("h1", {}, "Get paid what you ", el("em", {}, "agreed"), "."),
+        el("p", {}, "Every paid line is checked against what it should have been allowed: the contracted rate for its date of service, from your fee schedule, or the payer’s own usual rate where there isn’t one. Shortfalls are grouped by cause, so one request to the payer recovers every claim it touched."),
+        u ? el("p", { class: "source-line" }, icon(u.coverage.rates ? "file" : "database", "i sm"), basisLine, u.as_of ? ` · through ${fmtDate(u.as_of, "long")}` : "") : null,
+      ),
+      headActions,
+    ),
+  );
+  if (!u) {
+    page.appendChild(el("div", { class: "card empty-state" }, el("h2", {}, "No underpayment check in this report"), el("p", {}, "This report was made by an older version of Payer Drift.")));
+    return page;
+  }
+  const scrollToIntake = () => upRefs?.intake.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+  headActions.append(
+    ...[
+      el("button", { class: `btn${u.coverage.rates ? "" : " primary"}`, type: "button", onclick: scrollToIntake }, icon("upload", "i sm"), u.coverage.rates ? "Update fee schedule" : "Add your fee schedule"),
+      u.claims.length ? el("button", { class: "btn", type: "button", onclick: () => exportUnderpaid(null) }, icon("download", "i sm"), "Export CSV") : null,
+    ].filter(Boolean),
+  );
+
+  const rows = upRows();
+  const open = rows.filter((x) => x.left >= 0);
+  const reach = s.compared_lines + s.not_compared_lines;
+  const tile = (label, ic, value, small, sub) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
+  page.appendChild(
+    el(
+      "section",
+      { class: "kpis", "aria-label": "Underpayment figures" },
+      tile("Underpaid", "dollar", fmtMoney(s.owed), null, s.lines ? `${plural(s.lines, "line")} on ${plural(s.claims, "claim")}` : "Every compared line was paid as expected"),
+      tile("Still recoverable", "clock", fmtMoney(sumOf(open, (x) => x.c.owed)), null, open.length ? `${plural(open.length, "claim")} inside the appeal window` : s.claims ? "Every claim is past the appeal window" : "Nothing to recover"),
+      tile("Still being lost", "activity", fmtMoney(s.monthly), "/ month", s.active_patterns ? `${plural(s.active_patterns, "pattern")} still happening` : "Nothing still happening"),
+      tile("Contract coverage", "file", u.coverage.rates ? fmtPct(reach ? s.contract_lines / reach : 0, 0) : "None", null, u.coverage.rates ? `of paid lines · ${plural(u.coverage.rates, "rate")} for ${plural(u.coverage.payers.length, "payer")}` : "Add your fee schedule below"),
+    ),
+  );
+
+  const listHost = el("section", { class: "rules-list up-list", "aria-label": "Underpayment patterns" });
+  const toolbar = el("div", { class: "toolbar wl-toolbar", role: "group", "aria-label": "Claim filters" });
+  const tableHost = el("section", { class: "card ck-table-card up-table-card" });
+  const intake = el("section", { class: "card intake up-intake", id: "fee-schedule" });
+  page.append(listHost);
+  if (u.claims.length) page.append(toolbar, tableHost);
+  page.append(upCoverage(u), intake);
+  upRefs = { page, listHost, toolbar, tableHost, intake };
+  renderUpPatterns();
+  if (u.claims.length) {
+    buildUpToolbar();
+    renderUpTable();
+  }
+  buildUpIntake();
+  if (route.id) requestAnimationFrame(() => focusPattern(route.id));
+  return page;
+}
+
+function renderUpPatterns() {
+  const host = upRefs.listHost;
+  const u = underpaid();
+  host.textContent = "";
+  if (!u.patterns.length) {
+    const s = u.summary;
+    host.appendChild(
+      el(
+        "div",
+        { class: "card empty-state up-clear" },
+        el("div", { class: "dz-icon" }, icon(s.compared_lines ? "checkCircle" : "info")),
+        el("h2", {}, s.compared_lines ? "Paid as expected" : "Nothing to compare yet"),
+        el("p", {}, s.compared_lines ? `All ${plural(s.compared_lines, "paid line")} compared were allowed at the expected rate, give or take a dollar.` : "Underpayments are found on paid lines. Add remittances with paid claims, and your fee schedule, to compare them."),
+      ),
+    );
+    return;
+  }
+  host.append(...u.patterns.map((p, i) => upCard(p, i)));
+}
+
+function upCard(p, i) {
+  const st = upStats(i);
+  const cause = UP_CAUSE[p.cause] || UP_CAUSE.other;
+  const drift = p.drift ? driftById(p.drift) : null;
+  const units = p.cause === "units";
+  const perUnit = p.cause === "rate" || p.cause === "old_rate" || p.cause === "fee_cut";
+  const head = units ? "Units allowed" : perUnit ? "Per unit, paid of expected" : "Allowed of expected";
+  const shown = st.codes.slice(0, 6);
+  const evidence = el(
+    "div",
+    { class: "up-ev", role: "table", "aria-label": `What ${p.payer} paid, code by code` },
+    el("div", { class: "up-ev-row up-ev-head", role: "row" }, el("span", { role: "columnheader" }, "Code"), el("span", { role: "columnheader" }, head, el("span", { class: "up-key", "aria-hidden": "true" }, el("i", { class: "k-paid" }), "Allowed", el("i", { class: "k-short" }), "Short")), el("span", { role: "columnheader", class: "num" }, "Lines"), el("span", { role: "columnheader", class: "num" }, "Short")),
+    ...shown.map((k) => {
+      const share = units ? k.paidUnits / k.units : perUnit ? k.paidRate / k.rate : k.allowed / k.expected;
+      const value = units ? `${fmtInt(k.paidUnits)} of ${fmtInt(k.units)}` : perUnit ? `${cents(k.paidRate)} of ${cents(k.rate)}` : `${fmtMoney(k.allowed)} of ${fmtMoney(k.expected)}`;
+      return el(
+        "div",
+        { class: "up-ev-row", role: "row" },
+        el("span", { class: "up-ev-code", role: "cell" }, el("b", { class: "mono" }, k.code), el("span", {}, procedureLabel(k.code))),
+        el(
+          "span",
+          { class: "up-ev-bar", role: "cell" },
+          el("span", { class: "up-bar", "aria-hidden": "true" }, el("i", { style: { width: `${Math.max(2, Math.min(1, share) * 100)}%` } })),
+          el("span", { class: "up-val" }, value),
+        ),
+        el("span", { class: "num", role: "cell" }, fmtInt(k.lines)),
+        el("span", { class: "num strong", role: "cell" }, fmtMoney(k.short)),
+      );
+    }),
+    st.codes.length > shown.length ? el("p", { class: "up-ev-more faint" }, `+ ${plural(st.codes.length - shown.length, "more code")}`) : null,
+  );
+  const status = p.active
+    ? el("span", { class: "up-status on" }, el("span", { class: "dot" }), "Still happening")
+    : el("span", { class: "up-status" }, icon("check", "i xs"), `Stopped · last paid ${fmtDate(p.last_remit)}`);
+  return el(
+    "article",
+    { class: "card rule up-card", "data-id": p.id, id: `pattern-${p.id.replace(/[^A-Za-z0-9]+/g, "-")}` },
+    el(
+      "div",
+      { class: "rule-main" },
+      el(
+        "div",
+        { class: "rule-top" },
+        el("a", { class: "rt-payer", href: `#/payer/${encodeURIComponent(p.payer_id)}` }, icon("building", "i xs"), p.payer),
+        el("span", { class: "faint" }, "·"),
+        el("span", { class: "up-cause" }, icon(cause.icon, "i xs"), cause.label),
+        el("span", { class: "faint" }, "·"),
+        el("span", { class: `token basis-${p.basis}` }, p.basis === "contract" ? "Against contract" : "Against usual rate"),
+        status,
+      ),
+      el("h2", {}, p.title),
+      el("p", { class: "up-detail" }, p.detail),
+      evidence,
+      el("div", { class: "rule-fix" }, icon("bulb", "i sm"), el("p", {}, el("b", {}, "Fix. "), p.action)),
+    ),
+    el(
+      "aside",
+      { class: "rule-side" },
+      el("div", {}, el("div", { class: "rs-money" }, fmtMoney(p.owed)), el("div", { class: "rs-sub" }, "underpaid in all")),
+      el(
+        "dl",
+        { class: "rs-facts" },
+        el("div", {}, el("dt", {}, "Lines"), el("dd", {}, `${fmtInt(p.lines)} on ${plural(p.claims, "claim")}`)),
+        el("div", {}, el("dt", {}, p.since ? "Since" : "Service dates"), el("dd", {}, p.since ? fmtDate(p.since) : `${fmtDate(p.first_dos, "my")} → ${fmtDate(p.last_dos, "my")}`)),
+        el("div", {}, el("dt", {}, "Still recoverable"), el("dd", {}, st.openClaims ? `${fmtMoney(st.open)} · ${plural(st.openClaims, "claim")}` : "None")),
+        el("div", {}, el("dt", {}, "Run rate"), el("dd", {}, p.monthly >= 1 ? `${fmtMoney(p.monthly)} / month` : "Stopped")),
+      ),
+      el(
+        "div",
+        { class: "rs-actions" },
+        el("button", { class: "btn", type: "button", onclick: () => showPatternClaims(i) }, icon("table", "i sm"), `Show ${plural(p.claims, "claim")}`),
+        el("button", { class: "btn", type: "button", onclick: () => exportUnderpaid(i) }, icon("download", "i sm"), "Export for the payer"),
+        el("button", { class: "btn ghost", type: "button", onclick: () => copyText(upLetter(p)).then((ok) => ok !== false && toast("Request letter copied")) }, icon("copy", "i sm"), "Copy request letter"),
+        drift ? el("a", { class: "btn ghost", href: `#/drift/${encodeURIComponent(drift.id)}` }, icon("activity", "i sm"), "See the change") : null,
+      ),
+    ),
+  );
+}
+
+function showPatternClaims(i) {
+  Object.assign(state.up, { pattern: i, view: "all", payer: "all", q: "", shown: 50, open: new Set() });
+  if (upRefs?.search) upRefs.search.value = "";
+  upRefs.toolbar.textContent = "";
+  buildUpToolbar();
+  renderUpTable();
+  upRefs.tableHost.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+}
+
+function focusPattern(id) {
+  const card = upRefs?.listHost.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!card) return;
+  card.scrollIntoView({ block: "start", behavior: state.reduceMotion ? "auto" : "smooth" });
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 2200);
+}
+
+function upFiltered(except) {
+  const f = state.up;
+  const q = f.q.trim().toLowerCase();
+  return upRows().filter((r) => {
+    if (except !== "view" && f.view === "open" && r.left < 0) return false;
+    if (except !== "view" && f.view === "past" && r.left >= 0) return false;
+    if (f.payer !== "all" && r.c.payer_id !== f.payer) return false;
+    if (f.pattern != null && !r.pats.includes(f.pattern)) return false;
+    if (q) {
+      const hay = `${r.c.pcn} ${r.c.payer_claim_id} ${payerName(r.c.payer_id)} ${r.c.lines.map((l) => `${l.code} ${l.mods || ""}`).join(" ")}`.toLowerCase();
+      if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+}
+
+function buildUpToolbar() {
+  const host = upRefs.toolbar;
+  const f = state.up;
+  const base = upFiltered("view");
+  const counts = { open: base.filter((r) => r.left >= 0).length, past: base.filter((r) => r.left < 0).length, all: base.length };
+  const seg = el(
+    "div",
+    { class: "seg wl-seg", role: "group", "aria-label": "Claims by appeal window" },
+    ...Object.entries(UP_VIEWS).map(([k, label]) =>
+      el("button", { type: "button", "aria-pressed": f.view === k ? "true" : "false", onclick: () => { f.view = k; f.shown = 50; host.textContent = ""; buildUpToolbar(); renderUpTable(); } }, label, el("span", { class: "n" }, fmtInt(counts[k]))),
+    ),
+  );
+  const payers = [...new Set(upRows().map((r) => r.c.payer_id))];
+  const sel = el("select", { class: "select", "aria-label": "Filter by payer", onchange: (e) => { f.payer = e.target.value; f.shown = 50; host.textContent = ""; buildUpToolbar(); renderUpTable(); } }, el("option", { value: "all" }, "All payers"), ...payers.map((id) => el("option", { value: id }, payerName(id))));
+  sel.value = f.payer;
+  const search = el("input", { class: "search-input", type: "search", placeholder: "Claim, code, payer…", "aria-label": "Search underpaid claims", value: f.q, oninput: (e) => { f.q = e.target.value; f.shown = 50; renderUpTable(); } });
+  const pat = f.pattern != null ? underpaid().patterns[f.pattern] : null;
+  host.append(
+    ...[
+      seg,
+      sel,
+      pat ? el("button", { class: "chip-filter", type: "button", title: pat.title, onclick: () => { f.pattern = null; f.view = "open"; host.textContent = ""; buildUpToolbar(); renderUpTable(); } }, el("span", {}, pat.title), icon("x", "i xs")) : null,
+      el("div", { class: "search-wrap" }, icon("search", "i sm"), search),
+    ].filter(Boolean),
+  );
+  upRefs.search = search;
+}
+
+function renderUpTable() {
+  const host = upRefs?.tableHost;
+  if (!host) return;
+  host.textContent = "";
+  const f = state.up;
+  const list = upFiltered();
+  const pat = f.pattern != null ? underpaid().patterns[f.pattern] : null;
+  const total = sumOf(list, (r) => r.c.owed);
+  host.appendChild(
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("h3", { class: "card-title" }, `${plural(list.length, "underpaid claim")}${f.view === "all" ? "" : ` · ${UP_VIEWS[f.view].toLowerCase()}`}`),
+        el("p", { class: "card-sub" }, list.length ? `${fmtMoney(total, { cents: total < 1000 })} short${pat ? ` · ${pat.title}` : ""}. Most owed first; open a claim to see each line and the rate it was held to.` : "Open a claim to see each line and the rate it was held to."),
+      ),
+      list.length ? el("button", { class: "btn sm", type: "button", onclick: () => exportUnderpaid(f.pattern, list) }, icon("download", "i sm"), "Export these") : null,
+    ),
+  );
+  if (!list.length) {
+    host.appendChild(el("div", { class: "wl-empty" }, icon(f.view === "open" && !f.q ? "clock" : "search"), el("p", {}, f.view === "open" && !f.q && f.payer === "all" ? "No underpaid claim is still inside its appeal window. Change the window on the worklist’s settings, or see them all." : "No underpaid claims match these filters.")));
+    return;
+  }
+  const rows = [];
+  for (const r of list.slice(0, f.shown)) {
+    const c = r.c;
+    const key = `${c.payer_id}|${c.pcn}|${c.remit}`;
+    const open = f.open.has(key);
+    const toggle = () => { if (f.open.has(key)) f.open.delete(key); else f.open.add(key); renderUpTable(); host.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus(); };
+    const allowed = sumOf(c.lines, (l) => l.allowed);
+    rows.push(
+      el(
+        "tr",
+        { class: `ck-row${open ? " is-open" : ""}`, tabindex: 0, "data-key": key, "aria-expanded": open ? "true" : "false", onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
+        el("td", {}, el("div", { class: "strong mono" }, c.pcn), c.payer_claim_id ? el("div", { class: "sub mono" }, c.payer_claim_id) : null),
+        el("td", {}, payerName(c.payer_id)),
+        el("td", {}, c.dos ? fmtDate(c.dos) : el("span", { class: "faint" }, "—")),
+        el("td", {}, fmtDate(c.remit)),
+        el("td", { class: "ck-codes" }, ...c.lines.slice(0, 4).map((l) => el("span", { class: "code-chip w-risk" }, l.code + (l.mods ? `-${l.mods.replace(/:/g, "-")}` : ""), l.units !== 1 ? el("span", { class: "faint" }, ` ×${fmtInt(l.units)}`) : null)), c.lines.length > 4 ? el("span", { class: "faint" }, ` +${c.lines.length - 4}`) : null),
+        el("td", { class: "num" }, cents(allowed)),
+        el("td", { class: "num" }, el("span", { class: "strong" }, cents(c.owed))),
+        el("td", {}, r.left >= 0 ? el("div", { class: r.left <= 14 ? "soon" : null }, el("div", { class: "when" }, r.left <= 14 ? icon("clock", "i xs") : null, leftText(r.left)), el("div", { class: "sub" }, `by ${fmtDate(isoDay(toMs(c.remit) + appealDays(c.payer_id) * DAY))}`)) : el("span", { class: "faint" }, "Past window")),
+        el("td", { class: "chev" }, icon("right", "i sm")),
+      ),
+    );
+    if (open) rows.push(el("tr", { class: "ck-detail-row" }, el("td", { colspan: 9 }, upClaimDetail(c))));
+  }
+  host.appendChild(
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table wl-table ck-table up-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Claim"), el("th", {}, "Payer"), el("th", {}, "Service date"), el("th", {}, "Paid on"), el("th", {}, "Underpaid lines"), el("th", { class: "num" }, "Allowed"), el("th", { class: "num" }, "Short"), el("th", {}, "Appeal window"), el("th", { "aria-label": "Open" }))),
+        el("tbody", {}, ...rows),
+      ),
+    ),
+  );
+  if (list.length > f.shown) host.appendChild(el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { f.shown += 200; renderUpTable(); } }, `Show more (${fmtInt(list.length - f.shown)} remaining)`)));
+}
+
+function upClaimDetail(c) {
+  const u = underpaid();
+  const lineBlock = (l, i) => {
+    const p = u.patterns[l.pattern];
+    return el(
+      "div",
+      { class: "ck-line up-line" },
+      el(
+        "div",
+        { class: "l-head" },
+        el("span", { class: "l-n" }, String(i + 1)),
+        el("span", { class: "code-chip w-risk" }, l.code + (l.mods ? `-${l.mods.replace(/:/g, "-")}` : "")),
+        el("span", { class: "muted" }, procedureLabel(l.code)),
+        el("span", { class: "l-money" }, `${fmtInt(l.units)} unit${l.units === 1 ? "" : "s"} · billed ${cents(l.billed)} · paid ${cents(l.paid)}`),
+      ),
+      el(
+        "div",
+        { class: "up-figs" },
+        el("div", {}, el("span", {}, "Expected allowed"), el("strong", {}, cents(l.expected))),
+        el("div", {}, el("span", {}, "Allowed"), el("strong", {}, cents(l.allowed))),
+        el("div", { class: "short" }, el("span", {}, "Short"), el("strong", {}, cents(l.short))),
+      ),
+      el("p", { class: "up-why" }, icon(l.basis === "contract" ? "file" : "activity", "i xs"), el("span", {}, upWhy(c, l), " ", el("a", { href: upUrl(p) }, p.title.replace(/\.$/, ""), " →"))),
+    );
+  };
+  return el("div", { class: "ck-detail" }, ...c.lines.map(lineBlock));
+}
+
+function upCoverage(u) {
+  const s = u.summary;
+  const cov = u.coverage;
+  const total = s.contract_lines + s.usual_lines + s.not_compared_lines;
+  const seg = [
+    { key: "contract", label: "Your contract", n: s.contract_lines },
+    { key: "usual", label: "Payer’s usual rate", n: s.usual_lines },
+    { key: "none", label: "Not compared", n: s.not_compared_lines },
+  ];
+  const bar = el(
+    "div",
+    { class: "cov-bar", role: "img", "aria-label": seg.map((x) => `${x.label}: ${fmtInt(x.n)} lines`).join(", ") },
+    ...seg.filter((x) => x.n > 0).map((x) => el("i", { class: `cov-${x.key}`, style: { flexGrow: String(x.n) }, title: `${x.label}: ${plural(x.n, "line")} (${fmtPct(total ? x.n / total : 0, 0)})` })),
+  );
+  const legend = el(
+    "ul",
+    { class: "cov-legend" },
+    ...seg.map((x) => el("li", {}, el("span", { class: `sw cov-${x.key}` }), el("span", {}, x.label), el("strong", {}, fmtInt(x.n)), el("span", { class: "faint" }, total ? fmtPct(x.n / total, 0) : "—"))),
+  );
+  // Gaps: payers with no fee schedule at all once each, then single codes.
+  const noContract = new Map();
+  const codeGaps = [];
+  for (const g of cov.gaps) {
+    if (g.reason === "no_contract") {
+      const x = noContract.get(g.payer_id) || { payer_id: g.payer_id, payer: g.payer, lines: 0, allowed: 0, usual: 0, codes: 0 };
+      x.lines += g.lines;
+      x.allowed += g.allowed;
+      x.usual += g.usual;
+      x.codes++;
+      noContract.set(g.payer_id, x);
+    } else codeGaps.push(g);
+  }
+  // How the uncovered lines were handled instead.
+  const instead = (x) =>
+    x.usual === x.lines
+      ? "all compared with the payer’s usual rate instead"
+      : x.usual
+        ? `${fmtInt(x.usual)} compared with the payer’s usual rate, ${fmtInt(x.lines - x.usual)} not compared`
+        : "not compared: the payer’s own rate isn’t steady enough to check against";
+  const gapItems = [
+    ...[...noContract.values()].map((x) =>
+      el("li", {}, el("span", { class: "gap-icon" }, icon("building", "i sm")), el("div", {}, el("p", { class: "g-title" }, el("a", { href: `#/payer/${encodeURIComponent(x.payer_id)}` }, x.payer), cov.rates ? ": no fee schedule" : ""), el("p", { class: "g-sub" }, `${plural(x.lines, "paid line")} in ${plural(x.codes, "code")} (${fmtMoney(x.allowed)} allowed), ${instead(x)}.${cov.rates ? " Add its rates to compare them with the contract." : ""}`))),
+    ),
+    ...codeGaps.slice(0, 6).map((g) =>
+      el("li", {}, el("span", { class: "gap-icon" }, icon(g.reason === "modifier" ? "copy" : "file", "i sm")), el("div", {}, el("p", { class: "g-title" }, `${g.payer} · `, el("span", { class: "mono" }, g.code), ` ${g.label}`), el("p", { class: "g-sub" }, `${g.reason === "modifier" ? "No rate for the modifier billed" : "No contract rate for this code"}: ${plural(g.lines, "paid line")} (${fmtMoney(g.allowed)} allowed), ${instead(g)}.`))),
+    ),
+    ...cov.unmatched.map((name) =>
+      el("li", { class: "warn" }, el("span", { class: "gap-icon" }, icon("alert", "i sm")), el("div", {}, el("p", { class: "g-title" }, `Rates for “${name}” match no payer`), el("p", { class: "g-sub" }, "No remittance is from a payer with this name or ID. Check how the payer is named in the fee schedule."))),
+    ),
+  ];
+  if (codeGaps.length > 6) gapItems.push(el("li", { class: "more" }, el("span", { class: "faint" }, `+ ${plural(codeGaps.length - 6, "more code")} without a rate. Export the CSV from the command line to see them all.`)));
+  return el(
+    "section",
+    { class: "card up-coverage" },
+    el(
+      "div",
+      { class: "cov-main" },
+      el("h3", { class: "card-title" }, "What was compared"),
+      el("p", { class: "card-sub" }, `Each paid line is held to the most direct rate there is for it. Denied lines, secondary payments and lines with nothing allowed aren’t compared.`),
+      bar,
+      legend,
+      s.above_lines
+        ? el("p", { class: "cov-note" }, icon("info", "i sm"), el("span", {}, el("strong", {}, `${plural(s.above_lines, "line")} were allowed above your contract`), ` (${fmtMoney(s.above_amount)} more). Your fee schedule may be out of date for them.`))
+        : null,
+      el(
+        "details",
+        { class: "cov-method" },
+        el("summary", {}, icon("right", "i xs"), "How the expected amount is set"),
+        el(
+          "ul",
+          {},
+          el("li", {}, el("b", {}, "Contract. "), "The rate in your fee schedule for the payer, code and pricing modifiers (26, TC, 50…) on the date of service, times the units billed, never more than the charge."),
+          el("li", {}, el("b", {}, "Usual rate. "), "Without a contract rate, the payer’s own rate for the code, when at least 20 of its lines and 60% of them were allowed within 1% of one amount. After a detected fee cut, the rate before it."),
+          el("li", {}, el("b", {}, "Short. "), "At least $1 and 1% below a contract rate, or 5% below a usual rate. The payer’s latest decision on each line counts, so a corrected claim replaces the first payment."),
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "cov-gaps" },
+      el("h3", { class: "card-title" }, "Gaps"),
+      el("p", { class: "card-sub" }, gapItems.length ? (cov.rates ? "Paid lines your fee schedule doesn’t cover, and rows in it that match no payer." : "No fee schedule yet. These lines couldn’t be compared with a usual rate either.") : cov.rates ? "Your fee schedule covers every paid line." : "No fee schedule yet: every line is compared with the payer’s usual rate."),
+      gapItems.length ? el("ul", { class: "gap-list" }, ...gapItems) : null,
+    ),
+  );
+}
+
+function buildUpIntake() {
+  const host = upRefs.intake;
+  const r = state.report;
+  const server = state.mode === "server";
+  const canRead = server || state.engine !== "missing";
+  const demo = r.meta.synthetic;
+  const progress = el("i", {});
+  const status = el(
+    "p",
+    { class: "dz-status", "aria-live": "polite" },
+    !canRead ? "This copy of the dashboard can’t read files where it’s open now." : demo ? "The demo practice’s fee schedule is loaded. Drop yours with your remittances." : "A CSV: payer, procedure code, rate per unit and the dates it applies",
+  );
+  const ui = { status, progress, dz: null };
+  const take = (files) => addFiles(files, ui, false);
+  const pick = () => {
+    const input = el("input", { type: "file", multiple: true, accept: ".csv,.tsv,.txt,.835,.edi,.era,.x12,.dat,text/csv,text/plain", style: { display: "none" }, onchange: (e) => { take([...e.target.files]); input.remove(); } });
+    document.body.appendChild(input);
+    input.click();
+  };
+  const dz = el(
+    "div",
+    {
+      class: `dropzone${canRead ? "" : " disabled"}`,
+      ondragover: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.add("over"); },
+      ondragleave: () => dz.classList.remove("over"),
+      ondrop: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.remove("over"); dropped(e.dataTransfer).then(take); },
+    },
+    el("div", { class: "dz-icon" }, icon("file")),
+    el("h4", {}, canRead ? (r.underpaid?.coverage.rates && !demo ? "Drop an updated fee schedule" : "Drop your fee schedule") : "Reading files needs the live dashboard"),
+    status,
+    canRead
+      ? el(
+          "div",
+          { class: "btn-row" },
+          el("button", { class: "btn primary", type: "button", onclick: pick }, icon("file", "i sm"), "Choose files"),
+          el("button", { class: "btn", type: "button", onclick: downloadContractTemplate }, icon("download", "i sm"), "Template"),
+          demo && document.getElementById("pd-demo-contract") ? el("button", { class: "btn ghost", type: "button", onclick: downloadDemoContract }, icon("download", "i sm"), "Demo’s fee schedule") : null,
+        )
+      : el("p", { class: "muted" }, "Open the ", el("a", { href: LIVE_DEMO_URL.replace("#/data", "#/underpaid"), target: "_blank", rel: "noopener" }, "live demo"), ", or run ", el("code", {}, "payer-drift serve"), " on your computer."),
+    el("div", { class: "progress" }, progress),
+  );
+  ui.dz = dz;
+  const col = (name, example, help) => el("tr", {}, el("td", {}, el("span", { class: "token" }, name)), el("td", { class: "mono example" }, example), el("td", { class: "wrap help" }, help));
+  host.append(
+    el(
+      "div",
+      { class: "intake-drop" },
+      dz,
+      el("div", { class: "privacy-note" }, icon("lock", "i sm"), el("span", {}, el("strong", {}, server ? "Stays on this computer. " : "Stays in your browser. "), "Rates are compared where your remittances are read. A file added later replaces matching rows of an earlier one.")),
+    ),
+    el(
+      "div",
+      { class: "up-cols" },
+      el("h4", {}, "Fee schedule columns"),
+      el("p", { class: "muted" }, "One row per payer, code and rate period. When a rate changes, add a row with the date it starts. Common headers (CPT, HCPCS, fee, allowed, start date) are read too."),
+      el(
+        "div",
+        { class: "table-x" },
+        el(
+          "table",
+          { class: "data-table col-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "Column"), el("th", {}, "Example"), el("th", {}, "What it’s for"))),
+          el(
+            "tbody",
+            {},
+            col("payer_name, payer_id", "Meridian Mutual", "Either one. Matched to the payers in your remittances by ID, then by name."),
+            col("procedure_code", "97110", "CPT or HCPCS code."),
+            col("modifiers", "26", "Only modifiers that change the price count: 26, TC, 50, 52, 53, 62, 73, 74, 80–82, AS, CQ, CO. Leave empty for the global rate."),
+            col("rate", "37.17", "Allowed amount per unit."),
+            col("effective_from, effective_to", "2026-07-01", "When the rate applies. Leave the end empty while it’s current."),
+            col("notes", "2026 renewal", "Optional, kept for your reference."),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function contractTemplateText() {
+  return document.getElementById("pd-contract-template")?.textContent.trim() || "payer_name,payer_id,procedure_code,modifiers,rate,effective_from,effective_to,notes";
+}
+
+function saveCsv(text, name) {
+  const a = el("a", { href: URL.createObjectURL(new Blob([text.endsWith("\n") ? text : `${text}\n`], { type: "text/csv" })), download: name });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
+}
+
+function downloadContractTemplate() {
+  saveCsv(contractTemplateText(), "fee-schedule-template.csv");
+  toast("Fee schedule template downloaded");
+}
+
+function downloadDemoContract() {
+  saveCsv(document.getElementById("pd-demo-contract").textContent.trim(), "demo-fee-schedule.csv");
+  toast("The demo practice’s fee schedule downloaded");
+}
+
+// Every underpaid line, or one pattern's, as a list to send with a
+// reprocessing request.
+function exportUnderpaid(patternIndex, rows) {
+  const u = underpaid();
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const head = ["payer", "payer_id", "claim", "payer_claim_id", "date_of_service", "paid_date", "procedure_code", "modifiers", "units", "units_allowed", "billed", "expected_allowed", "allowed", "paid", "underpaid", "compared_with", "reason"];
+  const claims = rows ? rows.map((r) => r.c) : u.claims;
+  const out = [];
+  for (const c of claims) {
+    for (const l of c.lines) {
+      if (patternIndex != null && l.pattern !== patternIndex) continue;
+      out.push([payerName(c.payer_id), c.payer_id, c.pcn, c.payer_claim_id, c.dos || "", c.remit, l.code, (l.mods || "").replace(/:/g, " "), l.units, l.units_paid ?? l.units, l.billed.toFixed(2), l.expected.toFixed(2), l.allowed.toFixed(2), l.paid.toFixed(2), l.short.toFixed(2), l.basis === "contract" ? "contract" : "usual rate", upWhy(c, l)]);
+    }
+  }
+  const p = patternIndex != null ? u.patterns[patternIndex] : null;
+  const slug = p ? `${p.payer}-${p.cause}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "all";
+  saveCsv([head, ...out].map((row) => row.map(esc).join(",")).join("\n"), `underpaid-${slug}.csv`);
+  toast(`${plural(out.length, "underpaid line")} exported`);
+}
+
+function upLetter(p) {
+  const contract = p.basis === "contract";
+  const codes = p.codes.length > 1 ? `${p.codes.slice(0, -1).join(", ")} and ${p.codes[p.codes.length - 1]}` : p.codes[0];
+  let why;
+  if (p.cause === "units") why = `These lines were allowed for fewer units than were billed. The units billed are documented in the medical record, and the ${contract ? "contracted" : "usual"} rate applies to each one.`;
+  else if (p.cause === "old_rate") why = `Our amended fee schedule, effective ${fmtDate(p.since, "long")}, sets new rates for ${codes}. These claims, with dates of service from ${fmtDate(p.since, "long")}, were processed at the rates in effect before.`;
+  else if (p.cause === "reduction") why = `These lines were reduced as multiple procedures (CARC 59). Our agreement does not provide for this reduction on these codes.`;
+  else if (contract) why = `Under our agreement, ${codes} ${p.codes.length === 1 ? "is" : "are"} reimbursed at the contracted rate${p.expected_rate ? ` of ${cents(p.expected_rate)} per unit` : ""}. These lines were allowed${p.paid_rate ? ` at ${cents(p.paid_rate)} per unit` : " below it"}.`;
+  else why = `These lines were allowed${p.paid_rate ? ` at ${cents(p.paid_rate)} per unit` : " less"}, below the ${p.expected_rate ? `${cents(p.expected_rate)} ` : "rate "}you paid for the same service${p.since ? ` before ${fmtDate(p.since, "long")}` : ""}. We have not received notice of a fee schedule change. Please reprocess them at the prior rate, or send the notice and the new fee schedule.`;
+  return [
+    "Subject: Request to reprocess underpaid claims",
+    "",
+    `To ${p.payer} provider services,`,
+    "",
+    `We are writing about ${plural(p.lines, "service line")} on ${plural(p.claims, "claim")}, with dates of service from ${fmtDate(p.first_dos, "long")} to ${fmtDate(p.last_dos, "long")}, that were paid less than ${contract ? "our agreement provides" : "expected"}.`,
+    "",
+    why,
+    "",
+    `The difference is ${cents(p.owed)} in all. The attached list gives each claim number, your claim number, the date of service, the procedure, the units, the amount allowed and the amount expected.`,
+    "",
+    "Please reprocess these claims and pay the difference, or tell us in writing why the amounts allowed are correct.",
+    "",
+    "Sincerely,",
+    "[Your name]",
+    "[Practice name] · [NPI] · [Tax ID]",
+  ].join("\n");
+}
+
+function underpaidStrip() {
+  const u = underpaid();
+  if (!u || u.summary.owed < 1) return null;
+  const s = u.summary;
+  return el(
+    "a",
+    { class: "card wl-strip up-strip", href: "#/underpaid" },
+    el("span", { class: "ws-icon" }, icon("dollar")),
+    el(
+      "span",
+      { class: "ws-text" },
+      el("strong", {}, `${fmtMoney(s.owed)} underpaid on ${plural(s.claims, "paid claim")}`),
+      el("span", {}, `${plural(u.patterns.length, "pattern")}${s.monthly >= 1 ? ` · ${fmtMoney(s.monthly)} a month still being lost` : ""} · ${u.basis === "usual" ? "against each payer’s usual rate" : "against your contract"}`),
+    ),
+    el("span", { class: "btn" }, "See underpayments", icon("arrowRight", "i sm")),
+  );
+}
+
+function driftUnderpaidLink(d) {
+  const p = upPatterns().find((x) => x.drift === d.id);
+  if (!p) return null;
+  return el(
+    "a",
+    { class: "dh-drift as-btn", href: upUrl(p) },
+    icon("dollar", "i sm"),
+    el("span", {}, el("strong", {}, `${fmtMoney(p.owed)} underpaid so far. `), p.detail),
+    icon("arrowRight", "i sm"),
+  );
+}
+
+function payerUnderpaidCard(p) {
+  const u = underpaid();
+  if (!u) return null;
+  const list = u.patterns.filter((x) => x.payer_id === p.id);
+  const contract = u.coverage.payers.length && !u.coverage.gaps.some((g) => g.payer_id === p.id && g.reason === "no_contract");
+  return el(
+    "section",
+    { class: "card", style: { marginTop: "18px" } },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Underpayments"), el("p", { class: "card-sub" }, list.length ? `${fmtMoney(sumOf(list, (x) => x.owed))} short, compared with ${contract ? "your contract" : "its usual rate"}` : `Paid at ${contract ? "your contracted rates" : "its usual rate"} on every compared line.`))),
+    list.length
+      ? el("div", { class: "mini-drifts" }, ...list.map((x) => el("a", { class: "mini-drift", href: upUrl(x) }, el("span", { class: "mr-icon" }, icon("dollar", "i sm")), el("span", {}, el("div", { class: "t" }, x.title), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${fmtMoney(x.owed)} on ${plural(x.claims, "claim")}${x.active ? " · still happening" : ""}`)))))
+      : null,
+  );
+}
+
 /* ============================================================ claim check */
 
 let checkRefs = null;
@@ -3803,6 +4565,7 @@ function openPalette() {
   const pages = [
     { group: "Go to", icon: "activity", title: "Overview", sub: "Drifts, timeline and impact", run: () => go("#/") },
     { group: "Go to", icon: "table", title: "Worklist", sub: "Denied claims to work", run: () => go("#/worklist") },
+    { group: "Go to", icon: "dollar", title: "Underpayments", sub: "Paid less than the contract or the payer’s usual rate", run: () => go("#/underpaid") },
     { group: "Go to", icon: "flask", title: "Rules", sub: "Why each payer denies, and the fix", run: () => go("#/rules") },
     { group: "Go to", icon: "shield", title: "Check claims", sub: "Catch denials before you send", run: () => go("#/check") },
     { group: "Go to", icon: "grid", title: "Payers", sub: "Learned fingerprints", run: () => go("#/payers") },
@@ -3813,6 +4576,7 @@ function openPalette() {
     ...drifts().map((d) => ({ group: "Drifts", icon: (SEV[d.severity] || SEV.low).icon, title: d.headline, sub: `${d.kind_label} · ${impactText(d)}`, run: () => go(`#/drift/${encodeURIComponent(d.id)}`), hay: `${d.headline} ${d.code} ${d.carc} ${d.kind_label} ${d.code_label}` })),
     ...state.report.payers.map((p) => ({ group: "Payers", icon: "building", title: p.name, sub: `${p.state} · ${fmtInt(p.lines)} lines · ${p.cadence}`, run: () => go(`#/payer/${encodeURIComponent(p.id)}`), hay: `${p.name} ${p.id}` })),
     ...pages.map((x) => ({ ...x, hay: `${x.title} ${x.sub}` })),
+    ...upPatterns().map((x) => ({ group: "Underpayments", icon: "dollar", title: x.title, sub: `${fmtMoney(x.owed)} on ${plural(x.claims, "claim")}${x.active ? " · still happening" : ""}`, run: () => go(upUrl(x)), hay: `${x.title} ${x.payer} ${x.codes.join(" ")} underpaid underpayment` })),
     ...ruleList().map((x) => ({ group: "Rules", claim: true, icon: "flask", title: x.headline, sub: `${fmtPct(x.rate, 0)} denied · ${fmtMoney(x.monthly)}/mo · ${x.action}`, run: () => go(ruleUrl(x)), hay: `${x.headline} ${x.carc} ${x.conditions.map((c) => c.label).join(" ")} rule` })),
     ...(state.report.worklist ? worklistRows() : []).map((w) => ({ group: "Denied claims", claim: true, icon: "file", title: `${w.it.claim} · ${w.payer}`, sub: `${w.it.reason} ${codesText(w.it)} · ${fmtMoney(w.it.denied, { cents: true })} · ${w.outcome ? WL_OUTCOME[w.outcome.kind].label : (WL_STATUS[w.status] || WL_STATUS.open).label}`, run: () => go(`#/worklist/${encodeURIComponent(w.it.key)}`), hay: `${w.it.claim} ${w.it.icn || ""}` })),
   ];
@@ -3884,6 +4648,7 @@ function render(opts = {}) {
   wlRefs = null;
   rulesRefs = null;
   checkRefs = null;
+  upRefs = null;
   if (route.name !== "worklist" || !route.key) closeDrawer();
   app.textContent = "";
   app.appendChild(topbar(route));
@@ -3891,13 +4656,14 @@ function render(opts = {}) {
   if (route.name === "worklist") page = worklistPage(route);
   else if (route.name === "rules") page = rulesPage(route);
   else if (route.name === "check") page = checkPage();
+  else if (route.name === "underpaid") page = underpaidPage(route);
   else if (route.name === "payers") page = payersPage();
   else if (route.name === "payer") page = payerPage(route.id);
   else if (route.name === "data") page = dataPage();
   else page = overview(route);
   app.appendChild(page);
   app.appendChild(footer());
-  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", check: "Check claims", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
+  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", check: "Check claims", underpaid: "Underpayments", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
   document.title = `${titles[route.name] || "Overview"} · Payer Drift`;
   requestAnimationFrame(fitNav);
   if (opts.keepScroll) window.scrollTo(0, y);
@@ -3914,6 +4680,10 @@ window.addEventListener("hashchange", () => {
   }
   if (route.name === "rules" && route.id && rulesRefs && document.body.contains(rulesRefs.page)) {
     focusRule(route.id);
+    return;
+  }
+  if (route.name === "underpaid" && route.id && upRefs && document.body.contains(upRefs.page)) {
+    focusPattern(route.id);
     return;
   }
   if (route.name === "overview" && route.drift && overviewRefs && document.body.contains(overviewRefs.feed)) {
@@ -3949,7 +4719,7 @@ window.addEventListener("keydown", (e) => {
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "j" || e.key === "k")) { e.preventDefault(); stepDenial(e.key === "j" ? 1 : -1); return; }
   }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop, .modal-backdrop")) return;
-  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search || checkRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search || checkRefs?.search || upRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
   else if ((e.key === "j" || e.key === "k") && wlRefs && document.body.contains(wlRefs.page)) {
     const rows = [...wlRefs.tableHost.querySelectorAll("tbody tr")];
     const i = rows.indexOf(document.activeElement);

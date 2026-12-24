@@ -19,6 +19,7 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub worklist: crate::worklist::Worklist,
     pub rules: crate::rules::RuleBook,
+    pub underpaid: crate::underpay::Underpaid,
 }
 
 #[derive(Serialize)]
@@ -61,6 +62,7 @@ pub struct Kpis {
 
 #[derive(Serialize)]
 pub struct FileRow {
+    pub kind: &'static str,
     pub name: String,
     pub payer: String,
     pub payment_date: Option<NaiveDate>,
@@ -527,10 +529,12 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
 
     let rules = crate::rules::mine(ds, &drifts);
     let worklist = crate::worklist::build(all, &drifts, &rules);
+    let underpaid = crate::underpay::build(all, &drifts);
     let mut files: Vec<FileRow> = all
         .files
         .iter()
         .map(|f| FileRow {
+            kind: f.kind,
             name: f.name.clone(),
             payer: f.payer.clone(),
             payment_date: f.payment_date,
@@ -541,9 +545,11 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
             warnings: f.warnings.len(),
         })
         .collect();
+    // Fee schedules first, then remittances newest first.
     files.sort_by(|a, b| {
-        b.payment_date
-            .cmp(&a.payment_date)
+        (a.kind != "contract")
+            .cmp(&(b.kind != "contract"))
+            .then(b.payment_date.cmp(&a.payment_date))
             .then(a.name.cmp(&b.name))
     });
 
@@ -572,5 +578,6 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
         warnings: all.warnings.iter().take(200).cloned().collect(),
         worklist,
         rules,
+        underpaid,
     }
 }

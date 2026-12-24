@@ -1,0 +1,6 @@
+payer_name,payer_id,procedure_code,modifiers,rate,effective_from,effective_to,notes
+Meridian Mutual,MRDN1,97110,,35.40,2025-01-01,2026-06-30,Before the 2026 renewal
+Meridian Mutual,MRDN1,97110,,37.17,2026-07-01,,2026 renewal: therapy rates +5%
+Aurora Health Partners,AURHP,99214,,163.75,2025-01-01,,
+Aurora Health Partners,AURHP,73721,26,80.63,2025-01-01,,Professional component only
+Summit Shield,SMMT7,97140,,36.40,2025-01-01,,

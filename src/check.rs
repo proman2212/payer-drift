@@ -67,6 +67,8 @@ pub struct Learned {
     history: HashMap<(usize, String), Vec<Prior>>,
     rules: Vec<Rule>,
     drifts: Vec<Drift>,
+    /// Contracted rates, which value a line before the payer's history.
+    contract: crate::contract::Index,
 }
 
 fn normalize_name(s: &str) -> String {
@@ -209,6 +211,13 @@ impl Learned {
             history,
             rules: rep.rules.rules.clone(),
             drifts: rep.drifts.clone(),
+            contract: crate::contract::Index::new(
+                &ds.contract,
+                &ds.payers
+                    .iter()
+                    .map(|p| (p.key.clone(), p.name.clone()))
+                    .collect::<Vec<_>>(),
+            ),
         }
     }
 
@@ -258,9 +267,17 @@ impl Learned {
         (fits.len() == 1).then(|| fits[0])
     }
 
-    /// What a line should pay at the payer's recent allowed amount.
-    fn expected(&self, p: usize, l: &LineIn) -> Option<f64> {
+    /// What a line should pay: at the contracted rate when there is one,
+    /// else at the payer's recent allowed amount.
+    fn expected(&self, p: usize, l: &LineIn, as_of: NaiveDate) -> Option<f64> {
         let units = if l.units > 0.0 { l.units } else { 1.0 };
+        if let Ok(f) = self
+            .contract
+            .find(p, &l.code, &l.mods, l.dos.unwrap_or(as_of))
+        {
+            let v = f.rate.rate * units;
+            return Some(if l.billed > 0.0 { v.min(l.billed) } else { v });
+        }
         let v = match self
             .codes
             .get(&(p, l.code.clone()))
@@ -639,7 +656,7 @@ impl Learned {
         as_of: NaiveDate,
     ) -> LineCheck {
         let mut findings = Vec::new();
-        let expected = pi.and_then(|p| self.expected(p, l)).map(round2);
+        let expected = pi.and_then(|p| self.expected(p, l, as_of)).map(round2);
         if l.dos.is_none() {
             findings.push(Finding {
                 kind: "missing_dos",

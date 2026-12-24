@@ -1,7 +1,7 @@
 // Smoke test for the browser engine: load the WebAssembly module the way the
 // dashboard does, feed it files, and check the report it builds.
 //
-//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N]
+//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N] [--expect-underpaid N]
 //   node scripts/engine-smoke.mjs ENGINE.wasm --demo-claims CLAIMS.837
 //
 // With --demo-claims the engine loads the synthetic demo practice itself and
@@ -13,6 +13,8 @@ import { basename } from "node:path";
 const args = process.argv.slice(2);
 const expectAt = args.indexOf("--expect-drifts");
 const expected = expectAt >= 0 ? Number(args.splice(expectAt, 2)[1]) : null;
+const underAt = args.indexOf("--expect-underpaid");
+const expectedUnder = underAt >= 0 ? Number(args.splice(underAt, 2)[1]) : null;
 const claimsAt = args.indexOf("--demo-claims");
 const demoClaims = claimsAt >= 0 ? args.splice(claimsAt, 2)[1] : null;
 const [wasmPath, ...files] = args;
@@ -54,7 +56,7 @@ if (demoClaims) {
   process.exit(0);
 }
 
-const kinds = { 0: "unreadable", 1: "835", 2: "csv" };
+const kinds = { 0: "unreadable", 1: "835", 2: "csv", 3: "fee schedule" };
 const t0 = performance.now();
 for (const f of files) {
   const name = enc.encode(basename(f));
@@ -74,3 +76,7 @@ console.log(`${report.meta.lines} lines, ${report.meta.payers} payers, ${report.
 for (const d of report.drifts) console.log(`  ${d.severity.padEnd(8)} ${d.headline}`);
 if (!report.meta.lines) throw new Error("no service lines were learned");
 if (expected !== null && report.drifts.length !== expected) throw new Error(`expected ${expected} drifts, got ${report.drifts.length}`);
+const u = report.underpaid;
+console.log(`underpaid: $${Math.round(u.summary.owed)} on ${u.summary.claims} claims, compared with ${u.basis === "usual" ? "usual rates" : `${u.coverage.rates} contract rates`}`);
+for (const p of u.patterns) console.log(`  ${p.cause.padEnd(8)} ${p.title}`);
+if (expectedUnder !== null && u.patterns.length !== expectedUnder) throw new Error(`expected ${expectedUnder} underpayment patterns, got ${u.patterns.length}`);

@@ -64,6 +64,7 @@ pub fn load_paths(paths: &[PathBuf]) -> Result<Dataset> {
 pub enum Format {
     X12,
     Csv,
+    Contract,
 }
 
 impl Format {
@@ -71,6 +72,7 @@ impl Format {
         match self {
             Format::X12 => "835",
             Format::Csv => "csv",
+            Format::Contract => "contract",
         }
     }
 }
@@ -88,6 +90,18 @@ pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
                     f.payer = format!("{} payers", payers.len());
                 }
                 Some(Format::Csv)
+            }
+            Err(e) => {
+                ds.warnings.push(format!("{name}: {e}"));
+                None
+            }
+        };
+    }
+    if crate::contract::is_contract(text) {
+        return match crate::contract::parse(name, text) {
+            Ok(parsed) => {
+                ds.add_contract(name, text.len(), parsed);
+                Some(Format::Contract)
             }
             Err(e) => {
                 ds.warnings.push(format!("{name}: {e}"));

@@ -39,6 +39,8 @@ impl Interner {
 
 #[derive(Debug, Clone)]
 pub struct FileInfo {
+    /// `835`, `csv` (remittance lines) or `contract` (a fee schedule).
+    pub kind: &'static str,
     pub name: String,
     pub payer: String,
     pub payment_date: Option<NaiveDate>,
@@ -96,6 +98,10 @@ pub struct Line {
     pub adj: Vec<(u32, f64)>,
     pub remarks: Vec<String>,
     pub denied: bool,
+    /// Decided as a secondary or tertiary payer (claim status 2 or 3, or a
+    /// prior payer's adjustment OA-23): what it allows depends on what the
+    /// primary paid, so it isn't compared with a contract rate.
+    pub secondary: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -109,6 +115,8 @@ pub struct Dataset {
     pub codes: Interner,
     pub carcs: Interner,
     pub warnings: Vec<String>,
+    /// Contracted rates from fee schedule files.
+    pub contract: Vec<crate::contract::Rate>,
 }
 
 /// Title-case an all-caps payer name while keeping short acronyms (HMO, PPO).
@@ -158,6 +166,7 @@ impl Dataset {
     /// Add one parsed file.
     pub fn add_file(&mut self, name: &str, bytes: usize, parsed: ParseOutcome) {
         let mut info = FileInfo {
+            kind: "835",
             name: name.to_string(),
             payer: String::new(),
             payment_date: None,
@@ -235,6 +244,10 @@ impl Dataset {
                     let mut adj = Vec::new();
                     let mut pr = 0.0;
                     let mut co_other = 0.0;
+                    // Sequestration (CO-253) is taken from the payment, not
+                    // the allowed amount.
+                    let mut seq = 0.0;
+                    let mut prior_payer = false;
                     for a in svc
                         .adjustments
                         .iter()
@@ -249,6 +262,10 @@ impl Dataset {
                         if is_routine(&g, &r) {
                             if g == "PR" {
                                 pr += amt;
+                            } else if r == "253" {
+                                seq += amt;
+                            } else if r == "23" {
+                                prior_payer = true;
                             }
                             continue;
                         }
@@ -258,7 +275,7 @@ impl Dataset {
                             adj.push((k, amt));
                         }
                     }
-                    let allowed = svc.allowed.unwrap_or(svc.paid + pr).max(0.0);
+                    let allowed = svc.allowed.unwrap_or(svc.paid + pr + seq).max(0.0);
                     let denied = (svc.paid.abs() < 0.005 && svc.charge > 0.0 && co_other > 0.0)
                         || claim.status == 4;
                     let mut remarks = svc.remarks.clone();
@@ -277,11 +294,47 @@ impl Dataset {
                         adj,
                         remarks,
                         denied,
+                        secondary: prior_payer || matches!(claim.status, 2 | 3),
                     });
                 }
             }
         }
         self.files.push(info);
+    }
+
+    /// Add one fee schedule file.
+    pub fn add_contract(&mut self, name: &str, bytes: usize, parsed: crate::contract::Parsed) {
+        for w in &parsed.warnings {
+            self.warnings.push(format!("{name}: {w}"));
+        }
+        let payers: std::collections::BTreeSet<String> = parsed
+            .rates
+            .iter()
+            .map(|r| {
+                crate::contract::normalize_name(if r.payer_name.is_empty() {
+                    &r.payer_id
+                } else {
+                    &r.payer_name
+                })
+            })
+            .collect();
+        self.files.push(FileInfo {
+            kind: "contract",
+            name: name.to_string(),
+            payer: if payers.len() == 1 {
+                parsed.rates[0].payer_name.clone()
+            } else {
+                format!("{} payers", payers.len())
+            },
+            payment_date: None,
+            remittances: 0,
+            claims: 0,
+            lines: parsed.rates.len(),
+            paid: 0.0,
+            bytes,
+            warnings: parsed.warnings,
+        });
+        self.contract.extend(parsed.rates);
     }
 
     /// Line index range of each claim (lines are stored claim by claim).
@@ -362,6 +415,7 @@ impl Dataset {
             codes: self.codes.clone(),
             carcs: self.carcs.clone(),
             warnings: self.warnings.clone(),
+            contract: self.contract.clone(),
         })
     }
 

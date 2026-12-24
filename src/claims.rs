@@ -68,6 +68,11 @@ pub struct Batch {
 /// Read a file of claims: an 837 or a CSV.
 pub fn read(text: &str) -> Result<Batch, String> {
     let t = text.trim_start_matches('\u{feff}').trim_start();
+    if crate::contract::is_contract(t) {
+        return Err(
+            "this is a fee schedule (contracted rates), not claims to send: add it to the remittances Payer Drift learns from, to check for underpayments".into(),
+        );
+    }
     if t.starts_with("ISA") || t.starts_with("ST") || t.starts_with("GS") {
         parse_837(t)
     } else {

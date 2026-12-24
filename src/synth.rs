@@ -73,6 +73,28 @@ pub mod planted {
     pub fn cobalt_auth() -> NaiveDate {
         d(2026, 10, 7)
     }
+    /// The practice's renewed contract with Meridian Mutual raises its
+    /// therapy rates 5% for dates of service from this day. Meridian never
+    /// loads it and keeps paying the old rates. This is planted in the demo
+    /// contract only: the remittances don't change.
+    pub fn meridian_renewal() -> NaiveDate {
+        d(2026, 7, 1)
+    }
+    /// Codes the Meridian renewal raises.
+    pub const MERIDIAN_RENEWAL_CODES: &[&str] = &["97110", "97112", "97140", "97161", "97530"];
+    /// The renewal's increase.
+    pub const MERIDIAN_RENEWAL_RAISE: f64 = 1.05;
+    /// Summit Shield pays some multi-unit therapy lines for one unit less
+    /// than billed, writing the rest off as contractual (CO-45), all through
+    /// the data. One in this many eligible lines.
+    pub const SUMMIT_SHORT_EVERY: u64 = 23;
+    /// Whether Summit pays this line one unit short.
+    pub fn summit_short(payer: &str, code: &str, units: f64, pcn: &str, line: usize) -> bool {
+        payer == "SMMT7"
+            && super::is_therapy(code)
+            && units >= 2.0
+            && super::mix(pcn, line as u64).is_multiple_of(SUMMIT_SHORT_EVERY)
+    }
 }
 
 fn payers() -> Vec<PayerSpec> {
@@ -169,6 +191,32 @@ fn payers() -> Vec<PayerSpec> {
             deductible: false,
         },
     ]
+}
+
+/// A stable hash of a claim number and line, for choosing planted lines
+/// without drawing from the random stream (FNV-1a).
+fn mix(key: &str, salt: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in key.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (h >> 29)
+}
+
+fn cents(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// What a demo payer allows per unit for a code on a date of service: its
+/// fee schedule, exact to the cent, as real fee schedules are.
+fn payer_rate(p: &PayerSpec, code: &str, dos: NaiveDate) -> f64 {
+    let base = cents(fee(code).1 * p.fee);
+    if p.id == "AURHP" && code == "99214" && dos >= planted::aurora_fee_cut() {
+        cents(fee(code).1 * p.fee * 0.885)
+    } else {
+        base
+    }
 }
 
 /// (billed per unit, reference allowed per unit)
@@ -451,11 +499,13 @@ fn adjudicate(
     for (ln, line) in draft.lines.iter().enumerate() {
         let (bill_u, ref_u) = fee(line.code);
         let charge = (bill_u * line.units * 100.0).round() / 100.0;
-        let mut allowed_u = ref_u * p.fee * (1.0 + 0.012 * r.normal());
-        if p.id == "AURHP" && line.code == "99214" && draft.dos >= planted::aurora_fee_cut() {
-            allowed_u *= 0.885;
-        }
-        let allowed = ((allowed_u * line.units * 100.0).round() / 100.0).min(charge);
+        let _ = ref_u;
+        // Drawn and unused, so the random stream matches earlier versions
+        // of the demo (its denials, dates and claims stay the same).
+        let _ = r.normal();
+        let short = planted::summit_short(p.id, line.code, line.units, &draft.pcn, ln);
+        let paid_units = if short { line.units - 1.0 } else { line.units };
+        let allowed = cents(payer_rate(p, line.code, draft.dos) * paid_units).min(charge);
 
         // Denial decision: at most one reason per line.
         let mut denial: Option<(&str, &str, Option<&str>)> = None;
@@ -697,11 +747,8 @@ fn work_denials(
                 let code = d.code;
                 let mut s = String::new();
                 if won {
-                    let allowed = ((fee(code).1 * p.fee * d.units * (1.0 + 0.01 * r.normal()))
-                        * 100.0)
-                        .round()
-                        / 100.0;
-                    let allowed = allowed.min(d.charge);
+                    let _ = r.normal();
+                    let allowed = cents(payer_rate(p, code, c.draft.dos) * d.units).min(d.charge);
                     paid_t += allowed;
                     let co45 = ((d.charge - allowed) * 100.0).round() / 100.0;
                     let _ = write!(
@@ -842,7 +889,75 @@ pub fn demo_dataset(seed: u64) -> Dataset {
             Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
         }
     }
+    let text = demo_contract_csv();
+    match crate::contract::parse(DEMO_CONTRACT_FILE, &text) {
+        Ok(parsed) => ds.add_contract(DEMO_CONTRACT_FILE, text.len(), parsed),
+        Err(e) => ds.warnings.push(format!("{DEMO_CONTRACT_FILE}: {e}")),
+    }
     ds
+}
+
+/// The demo practice's fee schedule file.
+pub const DEMO_CONTRACT_FILE: &str = "northstar-fee-schedule.csv";
+
+/// Every code the demo practice bills.
+const FEE_CODES: &[&str] = &[
+    "99204", "99213", "99214", "20610", "J3301", "73030", "73562", "73721", "97161", "97110",
+    "97112", "97140", "97530",
+];
+
+/// The demo practice's contracted rates. Each payer's contract matches what
+/// it pays, except where the demo plants an underpayment: Aurora's 99214
+/// rate stays where it was when Aurora cuts it, and Meridian's 2026 renewal
+/// raises its therapy rates, which Meridian never loads. Tidewater Medicaid
+/// has no rates in the file (it pays the state fee schedule), so its lines
+/// are compared with its usual rate.
+pub fn demo_contract() -> Vec<crate::contract::Rate> {
+    let start = d(2025, 1, 1);
+    let renewal = planted::meridian_renewal();
+    let mut out = Vec::new();
+    for p in payers().iter().filter(|p| p.id != "TDWMC") {
+        let name = crate::model::display_name(p.name);
+        for &code in FEE_CODES {
+            let rate = cents(fee(code).1 * p.fee);
+            let row = |rate: f64, from: NaiveDate, to: Option<NaiveDate>, note: &str| {
+                crate::contract::Rate {
+                    payer_name: name.clone(),
+                    payer_id: p.id.into(),
+                    code: code.into(),
+                    mods: Vec::new(),
+                    rate,
+                    from: Some(from),
+                    to,
+                    note: note.into(),
+                    file: DEMO_CONTRACT_FILE.into(),
+                    row: 0,
+                }
+            };
+            if p.id == "MRDN1" && planted::MERIDIAN_RENEWAL_CODES.contains(&code) {
+                out.push(row(
+                    rate,
+                    start,
+                    Some(renewal - Duration::days(1)),
+                    "Before the 2026 renewal",
+                ));
+                out.push(row(
+                    cents(rate * planted::MERIDIAN_RENEWAL_RAISE),
+                    renewal,
+                    None,
+                    "2026 renewal: therapy rates +5%",
+                ));
+            } else {
+                out.push(row(rate, start, None, ""));
+            }
+        }
+    }
+    out
+}
+
+/// The demo fee schedule as a CSV, as a practice would keep it.
+pub fn demo_contract_csv() -> String {
+    crate::contract::to_csv(&demo_contract())
 }
 
 /// The demo practice's next batch of claims, dated the week after its last

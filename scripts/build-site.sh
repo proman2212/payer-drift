@@ -13,5 +13,9 @@ cargo build --profile wasm --target wasm32-unknown-unknown -p payer-drift-wasm
 cp target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm docs/engine.wasm
 node scripts/engine-smoke.mjs docs/engine.wasm examples/template.csv examples/meridian-2026-03-10.835 >/dev/null
 node scripts/engine-smoke.mjs docs/engine.wasm --demo-claims examples/claims-sample.837 >/dev/null
+mkdir -p target/site-smoke
+./target/release/payer-drift demo --csv --out target/site-smoke/demo.csv >/dev/null
+./target/release/payer-drift demo --contract --out target/site-smoke/fees.csv >/dev/null
+node scripts/engine-smoke.mjs docs/engine.wasm target/site-smoke/demo.csv target/site-smoke/fees.csv --expect-drifts 6 --expect-underpaid 3 >/dev/null
 
 echo "docs/index.html $(du -h docs/index.html | cut -f1), docs/engine.wasm $(du -h docs/engine.wasm | cut -f1)"

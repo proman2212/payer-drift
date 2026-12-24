@@ -34,7 +34,14 @@ pub struct Inner {
     /// Asked for with --worklist, so the demo saves there too. Otherwise the
     /// synthetic practice keeps its work in the browser, apart from real work.
     pub work_explicit: bool,
+    /// Fee schedules sent while the demo is loaded. They wait for the first
+    /// remittance file, which replaces the demo, since a fee schedule is
+    /// compared with the user's own remittances.
+    pub pending: Vec<(String, String)>,
 }
+
+/// Said when only fee schedules are sent over the demo practice.
+pub const NEEDS_REMITTANCES: &str = "a fee schedule is compared with your own remittances: add it together with your 835s or remittance CSV";
 
 impl Inner {
     fn work_file(&self) -> Option<&PathBuf> {
@@ -113,9 +120,36 @@ async fn ingest_file(
         Ok(g) => g,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    let last = q.rebuild.unwrap_or(1) == 1;
     if g.ds.synthetic {
+        if !crate::csv::is_template(&text) && crate::contract::is_contract(&text) {
+            let (status, ok, warnings) = if last {
+                g.pending.clear();
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    false,
+                    vec![NEEDS_REMITTANCES.to_string()],
+                )
+            } else {
+                g.pending.push((name.clone(), text));
+                (StatusCode::OK, true, Vec::new())
+            };
+            return (
+                status,
+                Json(serde_json::json!({
+                    "ok": ok,
+                    "name": name,
+                    "format": "contract",
+                    "warnings": warnings,
+                })),
+            )
+                .into_response();
+        }
         // First real file replaces the synthetic practice.
         g.ds = Dataset::new("Uploaded files");
+        for (n, t) in std::mem::take(&mut g.pending) {
+            ingest::add_text(&mut g.ds, &n, &t);
+        }
     }
     let format = ingest::add_text(&mut g.ds, &name, &text);
     let ok = format.is_some();
@@ -124,7 +158,7 @@ async fn ingest_file(
             .last()
             .map(|f| f.warnings.clone())
             .unwrap_or_default();
-    if q.rebuild.unwrap_or(1) == 1 {
+    if last {
         rebuild(&mut g);
     }
     let status = if ok {
@@ -150,6 +184,7 @@ async fn load_demo(State(s): State<Shared>) -> Response {
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     g.ds = synth::demo_dataset(g.seed);
+    g.pending.clear();
     rebuild(&mut g);
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -311,6 +346,7 @@ pub async fn serve(
         work,
         work_path,
         work_explicit,
+        pending: Vec::new(),
     };
     rebuild(&mut inner);
     let listener = tokio::net::TcpListener::bind(addr).await?;

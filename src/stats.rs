@@ -202,6 +202,31 @@ pub fn quantile(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - w) + sorted[hi] * w
 }
 
+/// For a series in time order, which values to keep when looking for level
+/// changes: a value is kept when it is within `tol` (relative) of the median
+/// of the `window` values before it or of the `window` values after it. An
+/// isolated outlier (one line paid for fewer units, a one-off reduction) is
+/// far from both and is dropped; the first values after a real step change
+/// match the values that follow them and are kept.
+pub fn level_consistent(values: &[f64], window: usize, tol: f64) -> Vec<bool> {
+    let near = |v: f64, side: &[f64]| {
+        if side.is_empty() {
+            return false;
+        }
+        let m = median(side);
+        m.abs() < f64::EPSILON || ((v - m) / m).abs() <= tol
+    };
+    (0..values.len())
+        .map(|i| {
+            let before = &values[i.saturating_sub(window)..i];
+            let after = &values[(i + 1).min(values.len())..(i + 1 + window).min(values.len())];
+            (before.is_empty() && after.is_empty())
+                || near(values[i], before)
+                || near(values[i], after)
+        })
+        .collect()
+}
+
 pub fn median(values: &[f64]) -> f64 {
     let mut v = values.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
@@ -265,6 +290,17 @@ mod tests {
 
     fn day(i: i64) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Duration::days(i)
+    }
+
+    #[test]
+    fn isolated_outliers_are_dropped_but_steps_are_kept() {
+        let mut v = vec![100.0; 40];
+        v[7] = 50.0; // one line paid at half
+        v.extend(vec![88.5; 40]); // a fee cut
+        v[60] = 44.25;
+        let keep = level_consistent(&v, 15, 0.15);
+        assert!(!keep[7] && !keep[60]);
+        assert_eq!(keep.iter().filter(|k| !**k).count(), 2);
     }
 
     #[test]

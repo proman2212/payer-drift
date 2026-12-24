@@ -1072,6 +1072,13 @@ fn amount_drifts(ctx: &Ctx) -> Vec<Drift> {
             continue;
         }
         vals.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        // A fee schedule change moves every line; a line paid short on its
+        // own (fewer units, a one-off reduction) is an underpayment, not a
+        // change, and would otherwise sway the means.
+        let per_unit: Vec<f64> = vals.iter().map(|v| v.1).collect();
+        let keep = stats::level_consistent(&per_unit, 15, 0.15);
+        let mut k = keep.into_iter();
+        vals.retain(|_| k.next().unwrap_or(true));
         let raw: Vec<f64> = vals.iter().map(|v| v.1).collect();
         let med = stats::median(&raw);
         let keyed: Vec<(NaiveDate, f64)> = vals.iter().map(|v| (v.0, v.1)).collect();
