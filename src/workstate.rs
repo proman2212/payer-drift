@@ -70,6 +70,12 @@ pub struct Settings {
     pub appeal_days: u32,
     #[serde(default)]
     pub payer_days: BTreeMap<String, u32>,
+    /// Timely filing: days from the date of service to send a claim, unless
+    /// a payer has its own limit.
+    #[serde(default = "default_days")]
+    pub filing_days: u32,
+    #[serde(default)]
+    pub payer_filing: BTreeMap<String, u32>,
 }
 
 fn default_days() -> u32 {
@@ -81,6 +87,8 @@ impl Default for Settings {
         Self {
             appeal_days: default_days(),
             payer_days: BTreeMap::new(),
+            filing_days: default_days(),
+            payer_filing: BTreeMap::new(),
         }
     }
 }
@@ -95,11 +103,11 @@ pub struct Patch {
     pub settings: Option<Settings>,
 }
 
-fn check_days(d: u32) -> Result<(), String> {
+fn check_days(d: u32, what: &str) -> Result<(), String> {
     if (1..=3650).contains(&d) {
         Ok(())
     } else {
-        Err(format!("appeal window of {d} days is out of range"))
+        Err(format!("{what} of {d} days is out of range"))
     }
 }
 
@@ -143,9 +151,13 @@ impl WorkState {
             }
         }
         if let Some(s) = &patch.settings {
-            check_days(s.appeal_days)?;
+            check_days(s.appeal_days, "appeal window")?;
             for &d in s.payer_days.values() {
-                check_days(d)?;
+                check_days(d, "appeal window")?;
+            }
+            check_days(s.filing_days, "filing limit")?;
+            for &d in s.payer_filing.values() {
+                check_days(d, "filing limit")?;
             }
         }
         let mut next = self.clone();
@@ -207,6 +219,17 @@ mod tests {
         st.apply(patch).unwrap();
         assert_eq!(st.items["P|A1|2026-01-02"].status, "appealed");
         assert_eq!(st.settings.payer_days["P"], 180);
+        assert_eq!(st.settings.filing_days, 90, "saved before filing limits");
+
+        let filing: Patch = serde_json::from_str(
+            r#"{"settings":{"appeal_days":120,"filing_days":365,"payer_filing":{"P":180}}}"#,
+        )
+        .unwrap();
+        st.apply(filing).unwrap();
+        assert_eq!(st.settings.payer_filing["P"], 180);
+        let too_long: Patch = serde_json::from_str(r#"{"settings":{"filing_days":9000}}"#).unwrap();
+        assert!(st.apply(too_long).unwrap_err().contains("filing limit"));
+        assert_eq!(st.settings.filing_days, 365);
 
         let bad: Patch =
             serde_json::from_str(r#"{"items":{"P|B2|2026-01-02":{"status":"maybe"}}}"#).unwrap();

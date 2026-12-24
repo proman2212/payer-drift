@@ -202,6 +202,8 @@ const store = {
 const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null, rule: null });
 const rulesDefaults = () => ({ payer: "all", cat: "all", q: "", sort: "monthly" });
 const upDefaults = () => ({ view: "open", payer: "all", q: "", pattern: null, open: new Set(), shown: 50 });
+const msDefaults = () => ({ view: null, payer: "all", q: "", pattern: null, open: new Set(), shown: 50 });
+const anDefaults = () => ({ range: 12, payer: "all", codesShown: 12 });
 const checkDefaults = () => ({ result: null, view: "todo", payer: "all", q: "", group: null, open: new Set(), shown: 60, autoTried: false, quick: null, quickResult: null });
 
 const state = {
@@ -227,6 +229,10 @@ const state = {
   check: checkDefaults(),
   // underpayments: claim filters
   up: upDefaults(),
+  // claims sent: filters
+  ms: msDefaults(),
+  // analytics: period and payer
+  an: anDefaults(),
 };
 
 const app = document.getElementById("app");
@@ -296,6 +302,8 @@ function parseRoute() {
   if (name === "rules") return { name: "rules", id };
   if (name === "check") return { name: "check" };
   if (name === "underpaid") return { name: "underpaid", id };
+  if (name === "claims") return { name: "claims", id };
+  if (name === "analytics") return { name: "analytics" };
   return { name: "overview" };
 }
 
@@ -337,8 +345,10 @@ function topbar(route) {
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
         link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
         link("#/underpaid", "Underpaid", route.name === "underpaid"),
+        link("#/claims", el("span", {}, "Claims", el("span", { class: "nav-long" }, " sent")), route.name === "claims", r.matching?.totals.overdue ? el("span", { class: "count", "aria-label": `${r.matching.totals.overdue} claims overdue` }, String(r.matching.totals.overdue)) : null),
         link("#/rules", "Rules", route.name === "rules"),
         link("#/check", el("span", {}, "Check", el("span", { class: "nav-long" }, " claims")), route.name === "check"),
+        link("#/analytics", "Analytics", route.name === "analytics"),
         link("#/payers", "Payers", route.name === "payers" || route.name === "payer"),
         link("#/data", el("span", {}, "Data", el("span", { class: "nav-long" }, " & method")), route.name === "data"),
       ),
@@ -349,9 +359,9 @@ function topbar(route) {
           "a",
           { class: "chip-data", href: "#/data", title: `${r.meta.source}. Use your own data` },
           el("span", { class: `dot${r.meta.synthetic ? "" : " live"}` }),
-          r.meta.synthetic ? "Synthetic demo" : "Your data",
-          el("span", { class: "faint" }, "·"),
-          range,
+          r.meta.synthetic ? el("span", {}, el("span", { class: "chip-long" }, "Synthetic demo"), el("span", { class: "chip-short" }, "Demo")) : "Your data",
+          el("span", { class: "chip-long faint" }, "·"),
+          el("span", { class: "chip-long" }, range),
         ),
         el("button", { class: "btn-search", type: "button", onclick: openPalette, "aria-label": "Search (Control or Command K)" }, icon("search", "i sm"), el("span", {}, "Search"), el("kbd", {}, navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K")),
         themeBtn,
@@ -888,6 +898,8 @@ function overview(route) {
   if (strip) page.appendChild(strip);
   const upStrip = underpaidStrip();
   if (upStrip) page.appendChild(upStrip);
+  const msStrip = claimsStrip();
+  if (msStrip) page.appendChild(msStrip);
 
   // section header + filters
   const counts = {
@@ -1123,6 +1135,8 @@ function renderDetail(first) {
   if (wlLink) card.appendChild(wlLink);
   const upLink = driftUnderpaidLink(d);
   if (upLink) card.appendChild(upLink);
+  const msLink = driftClaimsLink(d);
+  if (msLink) card.appendChild(msLink);
 
   // evidence
   if (d.examples.length) {
@@ -1436,7 +1450,7 @@ function payerPage(id) {
       ...mine.map((d) => el("button", { type: "button", class: "mini-drift", onclick: () => go(`#/drift/${encodeURIComponent(d.id)}`) }, el("span", { style: { marginTop: "2px" } }, badge(d.severity)), el("span", {}, el("div", { class: "t" }, d.headline), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${moveText(d)} · ${impactText(d)}`)))),
     ),
   );
-  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard, payerRulesCard(p), payerUnderpaidCard(p))));
+  page.appendChild(el("div", { class: "profile-grid" }, el("div", {}, codeCard, paidCard), el("div", {}, reasons, driftCard, payerRulesCard(p), payerUnderpaidCard(p), payerClaimsCard(p))));
   requestAnimationFrame(() => lineChart(paidHost, { points: p.weekly.map((w) => ({ t: w.t, v: w.paid, n: w.lines })), metric: "money", height: 220, label: "Weekly payments" }));
   return page;
 }
@@ -1467,12 +1481,12 @@ function dataPage() {
 
   // Intake: drop zone and the two accepted formats.
   const progress = el("i", {});
-  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV, and your fee schedule · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV, your fee schedule and the 837s you sent · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
   const ui = { status, progress, dz: null };
   const pick = (folder) => {
     const input = el("input", { type: "file", multiple: true, style: { display: "none" }, onchange: (e) => { addFiles([...e.target.files], ui, folder); input.remove(); } });
     if (folder) input.setAttribute("webkitdirectory", "");
-    else input.setAttribute("accept", ".835,.edi,.era,.txt,.x12,.dat,.csv,.tsv,text/csv,text/plain");
+    else input.setAttribute("accept", ".835,.837,.edi,.era,.txt,.x12,.dat,.clm,.csv,.tsv,text/csv,text/plain");
     document.body.appendChild(input);
     input.click();
   };
@@ -1520,6 +1534,12 @@ function dataPage() {
         "Your contracted rates per payer and code, with the dates they apply. Add it with your remittances to find claims paid below the contract.",
         el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadContractTemplate }, icon("download", "i sm"), "Download template"), el("a", { class: "btn ghost", href: "#/underpaid" }, "Underpayments", icon("arrowRight", "i sm"))),
       ),
+      tile(
+        "file",
+        "Claims sent",
+        "The 837s you sent, or a claims CSV with the date each was sent. Added with your remittances, they show the claims a payer never answered and the lines it left off.",
+        el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadClaimsTemplate }, icon("download", "i sm"), "Claims template"), el("a", { class: "btn ghost", href: "#/claims" }, "Claims sent", icon("arrowRight", "i sm"))),
+      ),
       el("p", { class: "history-hint" }, icon("clock", "i xs"), "About 6 months of history gives a usable baseline; 12 months or more is better."),
     ),
   );
@@ -1560,7 +1580,9 @@ function dataPage() {
 
   // Files learned from, and the method.
   const fileRows = r.files.slice(0, state.filesShown).map((f) =>
-    f.kind === "contract"
+    f.kind === "sent"
+      ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Claims sent")), el("td", {}, f.payer || "—"), el("td", {}, f.payment_date ? el("span", { title: "Last date sent" }, fmtDate(f.payment_date)) : el("span", { class: "faint" }, "—")), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, el("a", { href: "#/claims", title: `${fmtMoney(f.billed, { cents: true })} billed` }, "Match")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
+      : f.kind === "contract"
       ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Fee schedule")), el("td", {}, f.payer || "—"), el("td", {}, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, plural(f.lines, "rate")), el("td", { class: "num" }, el("a", { href: "#/underpaid" }, "Compare")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
       : el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name)), el("td", {}, f.payer || "—"), el("td", {}, fmtDate(f.payment_date)), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, fmtMoney(f.paid, { cents: true })), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK"))),
   );
@@ -1604,7 +1626,7 @@ function dataPage() {
 
 /* ---------------------------------------------------------------- intake */
 
-const READABLE = /\.(835|edi|era|txt|x12|dat|csv|tsv)$/i;
+const READABLE = /\.(835|837|edi|era|txt|x12|dat|clm|csv|tsv)$/i;
 
 // Files from a drop, including the contents of dropped folders.
 async function dropped(dt, readable = READABLE) {
@@ -1630,7 +1652,7 @@ async function addFiles(files, ui, fromFolder) {
   files = files.filter((f) => !f.name.startsWith("."));
   if (fromFolder) files = files.filter((f) => READABLE.test(f.name) || !f.name.includes("."));
   if (!files.length) {
-    ui.status.textContent = fromFolder ? "No 835 or CSV files in that folder." : "No files to read.";
+    ui.status.textContent = fromFolder ? "No 835, 837 or CSV files in that folder." : "No files to read.";
     return;
   }
   ui.dz.classList.add("busy");
@@ -1645,21 +1667,28 @@ async function addFiles(files, ui, fromFolder) {
 
 const nextFrame = () => new Promise((res) => requestAnimationFrame(() => setTimeout(res, 0)));
 
-// A fee schedule added to data already loaded: keep the worklist and filters.
-function showContractAdded(report, read) {
+// A fee schedule or claims sent added to data already loaded: keep the
+// worklist and filters.
+function showContractAdded(report, contracts, sent = 0) {
   state.report = report;
   state.check = checkDefaults();
   state.up = upDefaults();
+  state.ms = msDefaults();
   wlCache = null;
   upCache = null;
+  msCache = null;
   const rates = report.underpaid?.coverage.rates || 0;
-  toast(`Fee schedule${read === 1 ? "" : "s"} added · ${plural(rates, "contracted rate")} now compared`);
-  if (parseRoute().name === "underpaid") render();
-  else go("#/underpaid");
+  const bits = [contracts ? `Fee schedule${contracts === 1 ? "" : "s"} added · ${plural(rates, "contracted rate")} now compared` : null, sent ? `${plural(report.matching?.totals.sent || 0, "claim")} sent, matched with your remittances` : null].filter(Boolean);
+  toast(bits.join(" · "));
+  const to = sent ? "claims" : "underpaid";
+  if (parseRoute().name === to) render();
+  else go(`#/${to}`);
 }
 
+const needsRemittances = (contracts, sent) => (sent && !contracts ? NEEDS_REMITTANCES_SENT : contracts && !sent ? NEEDS_REMITTANCES : "Fee schedules and claims sent are compared with your own remittances: add them together with your 835s or remittance CSV, or add those on the Data page first.");
+
 const unreadable = (files, failed, w) =>
-  `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s, a remittance CSV or a fee schedule${w ? `: ${w}` : "."}`;
+  `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s, a remittance CSV, a fee schedule or claims sent${w ? `: ${w}` : "."}`;
 
 function showLearned(report, read, failed) {
   state.report = report;
@@ -1675,7 +1704,7 @@ function showLearned(report, read, failed) {
 }
 
 async function ingestServer(files, ui) {
-  let remits = 0, contracts = 0, failed = 0, lastWarning = "";
+  let remits = 0, contracts = 0, sent = 0, failed = 0, lastWarning = "";
   const own = !state.report.meta.synthetic;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
@@ -1685,6 +1714,7 @@ async function ingestServer(files, ui) {
       const body = await res.json();
       if (res.ok && body.ok) {
         if (body.format === "contract") contracts++;
+        else if (body.format === "sent") sent++;
         else remits++;
       } else {
         failed++;
@@ -1696,17 +1726,18 @@ async function ingestServer(files, ui) {
     ui.progress.style.width = `${((i + 1) / files.length) * 100}%`;
   }
   const report = await loadReport();
-  if (!own && !remits && (contracts || /fee schedule/.test(lastWarning))) {
-    // The server holds fee schedules sent over the demo until remittances come.
-    ui.status.textContent = NEEDS_REMITTANCES;
+  if (!own && !remits && (contracts || sent || /fee schedule|claims sent/.test(lastWarning))) {
+    // The server holds fee schedules and claims sent over the demo until
+    // remittances come.
+    ui.status.textContent = needsRemittances(contracts || /fee schedule/.test(lastWarning), sent || /claims sent/.test(lastWarning));
     return;
   }
-  if (!remits && !contracts) {
+  if (!remits && !contracts && !sent) {
     ui.status.textContent = unreadable(files, failed, report.warnings[report.warnings.length - 1] || lastWarning);
     return;
   }
-  if (!remits) showContractAdded(report, contracts);
-  else showLearned(report, remits + contracts, failed);
+  if (!remits) showContractAdded(report, contracts, sent);
+  else showLearned(report, remits + contracts + sent, failed);
 }
 
 const ENGINE_URL = "engine.wasm";
@@ -1802,13 +1833,14 @@ async function ingestLocal(files, ui) {
     engineDemo = false;
   }
   const total = files.reduce((a, f) => a + f.size, 0) || 1;
-  let remits = 0, contracts = 0, failed = 0, done = 0;
+  let remits = 0, contracts = 0, sent = 0, failed = 0, done = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
     try {
       const kind = eng.add(f.name, new Uint8Array(await f.arrayBuffer()));
       if (kind === 3) contracts++;
+      else if (kind === 4) sent++;
       else if (kind) remits++;
       else failed++;
     } catch (err) {
@@ -1834,9 +1866,9 @@ async function ingestLocal(files, ui) {
     return;
   }
   ui.progress.style.width = "100%";
-  if (!remits && (!contracts || !state.local)) {
+  if (!remits && (!(contracts || sent) || !state.local)) {
     const w = report.warnings[report.warnings.length - 1];
-    ui.status.textContent = contracts ? NEEDS_REMITTANCES : unreadable(files, failed, w && w.replace(/^[^:]+:\s*/, ""));
+    ui.status.textContent = contracts || sent ? needsRemittances(contracts, sent) : unreadable(files, failed, w && w.replace(/^[^:]+:\s*/, ""));
     if (!state.local) {
       eng.reset();
       engineDemo = false;
@@ -1844,11 +1876,11 @@ async function ingestLocal(files, ui) {
     return;
   }
   if (!remits) {
-    showContractAdded(report, contracts);
+    showContractAdded(report, contracts, sent);
     return;
   }
   state.local = true;
-  showLearned(report, remits + contracts, failed);
+  showLearned(report, remits + contracts + sent, failed);
 }
 
 async function restoreDemo() {
@@ -1958,7 +1990,7 @@ const work = {
   rev: 0,
   data: null,
   empty() {
-    return { version: 1, items: {}, settings: { appeal_days: 90, payer_days: {} } };
+    return { version: 1, items: {}, settings: { appeal_days: 90, payer_days: {}, filing_days: 90, payer_filing: {} } };
   },
   normalize(d) {
     const out = this.empty();
@@ -1967,6 +1999,8 @@ const work = {
       if (d.settings) {
         out.settings.appeal_days = Number(d.settings.appeal_days) || 90;
         out.settings.payer_days = d.settings.payer_days && typeof d.settings.payer_days === "object" ? d.settings.payer_days : {};
+        out.settings.filing_days = Number(d.settings.filing_days) || 90;
+        out.settings.payer_filing = d.settings.payer_filing && typeof d.settings.payer_filing === "object" ? d.settings.payer_filing : {};
       }
     }
     return out;
@@ -2050,7 +2084,10 @@ function resetWorklist() {
   state.rules = rulesDefaults();
   state.check = checkDefaults();
   state.up = upDefaults();
+  state.ms = msDefaults();
+  state.an = anDefaults();
   wlCache = null;
+  msCache = null;
   work.load().then(() => {
     wlCache = null;
     if (state.mode === "server") render({ keepScroll: true });
@@ -2821,7 +2858,7 @@ function openWlSettings() {
       if (!(d >= 1 && d <= 3650)) { days.focus(); return; }
       const payer_days = {};
       for (const { p, input } of per) { const v = Math.round(Number(input.value)); if (input.value !== "" && v >= 1 && v <= 3650 && v !== d) payer_days[p.id] = v; }
-      if (await work.put({}, { appeal_days: d, payer_days })) toast("Appeal windows saved");
+      if (await work.put({}, { ...work.data.settings, appeal_days: d, payer_days })) toast("Appeal windows saved");
       close();
       render({ keepScroll: true });
     } },
@@ -3036,7 +3073,7 @@ function ruleCard(r) {
   const n = (t) => t.n ?? t.matched;
   const evidence = el(
     "div",
-    { class: "evidence", role: "table", "aria-label": `How often ${r.payer} denies with ${r.carc}` },
+    { class: "rule-ev", role: "table", "aria-label": `How often ${r.payer} denies with ${r.carc}` },
     el("div", { class: "ev-row ev-head", role: "row" }, el("span", { role: "columnheader" }, "Lines"), el("span", { role: "columnheader", "aria-hidden": "true" }), el("span", { role: "columnheader", class: "num" }, "Denied"), el("span", { role: "columnheader", class: "num" }, "Of")),
     ...ev.map((e) =>
       el(
@@ -3235,6 +3272,7 @@ const UP_CAUSE = {
   units: { label: "Units cut", icon: "grid" },
   reduction: { label: "Reduction", icon: "down" },
   fee_cut: { label: "Fee cut", icon: "down" },
+  recoded: { label: "Paid as another code", icon: "copy" },
   other: { label: "Other rates", icon: "info" },
 };
 const UP_VIEWS = { open: "Recoverable", past: "Past window", all: "All" };
@@ -3284,7 +3322,9 @@ function upWhy(c, l) {
         ? `Allowed ${cents(l.allowed / l.units)} per unit, the rate before ${fmtDate(l.from, "long")}`
         : cause === "reduction"
           ? `Allowed ${cents(l.allowed)} after a multiple-procedure reduction`
-          : `Allowed ${cents(l.allowed / l.units)} per unit`;
+          : cause === "recoded"
+            ? `Paid as ${l.paid_as}: allowed ${cents(l.allowed / l.units)} per unit`
+            : `Allowed ${cents(l.allowed / l.units)} per unit`;
   return `${src}. ${what}.`;
 }
 
@@ -3869,6 +3909,7 @@ function upLetter(p) {
   if (p.cause === "units") why = `These lines were allowed for fewer units than were billed. The units billed are documented in the medical record, and the ${contract ? "contracted" : "usual"} rate applies to each one.`;
   else if (p.cause === "old_rate") why = `Our amended fee schedule, effective ${fmtDate(p.since, "long")}, sets new rates for ${codes}. These claims, with dates of service from ${fmtDate(p.since, "long")}, were processed at the rates in effect before.`;
   else if (p.cause === "reduction") why = `These lines were reduced as multiple procedures (CARC 59). Our agreement does not provide for this reduction on these codes.`;
+  else if (p.cause === "recoded") why = `These lines were billed as ${codes} and processed as a lower-level code, as your remittances show (SVC06). The medical record documents the service billed, and ${contract ? "our agreement reimburses it" : "it is reimbursed"}${p.expected_rate ? ` at ${cents(p.expected_rate)} per unit` : ""}. The records are available on request.`;
   else if (contract) why = `Under our agreement, ${codes} ${p.codes.length === 1 ? "is" : "are"} reimbursed at the contracted rate${p.expected_rate ? ` of ${cents(p.expected_rate)} per unit` : ""}. These lines were allowed${p.paid_rate ? ` at ${cents(p.paid_rate)} per unit` : " below it"}.`;
   else why = `These lines were allowed${p.paid_rate ? ` at ${cents(p.paid_rate)} per unit` : " less"}, below the ${p.expected_rate ? `${cents(p.expected_rate)} ` : "rate "}you paid for the same service${p.since ? ` before ${fmtDate(p.since, "long")}` : ""}. We have not received notice of a fee schedule change. Please reprocess them at the prior rate, or send the notice and the new fee schedule.`;
   return [
@@ -4553,6 +4594,1314 @@ function exportCheck() {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
 }
 
+/* =========================================================== claims sent */
+
+let msRefs = null;
+let msCache = null;
+
+const MS_KIND = {
+  lost_batch: { label: "Batch never answered", icon: "folder" },
+  no_response: { label: "No answer", icon: "clock" },
+  no_remittances: { label: "No remittances yet", icon: "info" },
+  missing_lines: { label: "Lines left off", icon: "grid" },
+  recoded: { label: "Paid as another code", icon: "copy" },
+  slow: { label: "Slower than usual", icon: "activity" },
+};
+const MS_STATUS = {
+  overdue: { label: "Overdue", icon: "alert", cls: "st-bad" },
+  waiting: { label: "Waiting", icon: "clock", cls: "st-wait" },
+  paid: { label: "Paid", icon: "checkCircle", cls: "st-good" },
+  partial: { label: "Partly decided", icon: "alert", cls: "st-work" },
+  denied: { label: "Denied", icon: "ban", cls: "st-bad" },
+};
+const MS_ISSUE = {
+  no_response: "No answer in time",
+  slow: "Past the payer’s old time",
+  resubmitted: "Corrected claim",
+  missing_lines: "Lines left off",
+  recoded: "Paid as another code",
+  other_payer: "Answered by another payer",
+  no_remittances: "No remittances from this payer",
+};
+const MS_LINE = {
+  waiting: { label: "Waiting", cls: "st-wait", icon: "clock" },
+  paid: { label: "Paid", cls: "st-good", icon: "checkCircle" },
+  denied: { label: "Denied", cls: "st-bad", icon: "ban" },
+  missing: { label: "No decision", cls: "st-bad", icon: "alert" },
+  recoded: { label: "Paid as another code", cls: "st-work", icon: "copy" },
+};
+const MS_VIEWS = { overdue: "Overdue", issues: "Answered, not as sent", waiting: "Waiting", all: "All" };
+const NEEDS_REMITTANCES_SENT = "Claims sent are matched with the remittances that answer them: add them together with your 835s or remittance CSV, or add those on the Data page first.";
+
+const matching = () => state.report.matching || null;
+const msUrl = (p) => `#/claims/${encodeURIComponent(p.id)}`;
+const msPayerName = (id) => matching()?.payers.find((p) => p.payer_id === id)?.payer || payerName(id);
+const filingDays = (payerId) => Number(work.data.settings.payer_filing?.[payerId]) || Number(work.data.settings.filing_days) || 90;
+const filingDeadline = (c) => (c.dos ? toMs(c.dos) + filingDays(c.payer_id) * DAY : null);
+const msAnswered = (c) => c.status !== "waiting" && c.status !== "overdue";
+const lineName = (l) => l.code + (l.mods ? `-${l.mods.replace(/:/g, "-")}` : "");
+
+function msRows() {
+  const m = matching();
+  if (!m?.ready) return [];
+  const key = `${wlAsOf()}|${work.data.settings.filing_days}|${JSON.stringify(work.data.settings.payer_filing || {})}`;
+  if (msCache?.m === m && msCache.key === key) return msCache.rows;
+  const now = wlAsOf();
+  const rows = m.claims.map((c) => {
+    const due = filingDeadline(c);
+    return { c, due, left: due == null || msAnswered(c) ? null : Math.round((due - now) / DAY), view: c.status === "overdue" ? "overdue" : c.status === "waiting" ? "waiting" : "issues" };
+  });
+  msCache = { m, key, rows };
+  return rows;
+}
+
+function msDefaultView() {
+  const rows = msRows();
+  return ["overdue", "issues", "waiting"].find((v) => rows.some((r) => r.view === v)) || "all";
+}
+
+function claimsPage(route) {
+  const m = matching();
+  const page = el("main", { class: "page", id: "main" });
+  const head = el("div", { class: "btn-row" });
+  const t = m?.totals;
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("file", "i sm"), "Claims sent"),
+        el("h1", {}, "Every claim, ", el("em", {}, "answered"), "."),
+        el("p", {}, "The claims you sent (837s or a claims CSV) are matched with the remittances that answer them. Payer Drift learns how long each payer takes to answer and flags what it hasn’t: claims past their time, batches that never arrived, lines left off a remittance and lines paid under another code."),
+        m?.ready ? el("p", { class: "source-line" }, icon("file", "i sm"), `${plural(t.sent, "claim")} sent ${fmtDate(m.first_sent, "long")} to ${fmtDate(m.last_sent, "long")} · matched with remittances through ${fmtDate(m.as_of, "long")}`) : null,
+      ),
+      head,
+    ),
+  );
+  if (!m) {
+    page.appendChild(el("div", { class: "card empty-state" }, el("h2", {}, "No claim matching in this report"), el("p", {}, "This report was made by an older version of Payer Drift.")));
+    return page;
+  }
+  const intake = el("section", { class: "card intake ms-intake", id: "claims-sent" });
+  const scrollToIntake = () => intake.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+  head.append(
+    ...[
+      el("button", { class: `btn${m.ready ? "" : " primary"}`, type: "button", onclick: scrollToIntake }, icon("upload", "i sm"), m.ready ? "Add claims sent" : "Add the claims you sent"),
+      m.ready ? el("button", { class: "btn", type: "button", onclick: openFilingSettings }, icon("clock", "i sm"), "Filing limits") : null,
+      m.claims.length ? el("button", { class: "btn", type: "button", onclick: () => exportClaims(null) }, icon("download", "i sm"), "Export CSV") : null,
+    ].filter(Boolean),
+  );
+  msRefs = { page, intake };
+  if (!m.ready) {
+    page.appendChild(
+      el(
+        "div",
+        { class: "card empty-state ms-empty" },
+        el("div", { class: "dz-icon" }, icon("file")),
+        el("h2", {}, "Add the claims you sent"),
+        el("p", {}, "Remittances only show the claims a payer answered. Add the 837s you sent, or a claims CSV with the date each was sent, to find the ones it never answered, batches it never received and lines it left off."),
+      ),
+      intake,
+    );
+    buildMsIntake();
+    return page;
+  }
+
+  const rate = t.sent ? t.answered / t.sent : 0;
+  const tile = (label, ic, value, small, sub) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
+  const lineIssues = t.missing_lines + t.recoded_lines;
+  page.appendChild(
+    el(
+      "section",
+      { class: "kpis", "aria-label": "Claim matching figures" },
+      tile("Overdue", "alert", fmtMoney(t.overdue_billed), null, t.overdue ? `${plural(t.overdue, "claim")} past the payer’s usual time` : "Every claim is inside its payer’s time"),
+      tile("Waiting", "clock", fmtMoney(t.waiting_billed), null, `${plural(t.waiting, "claim")} not answered yet, still on time`),
+      tile("Answered", "checkCircle", fmtPct(rate, 1), null, `${fmtInt(t.answered)} of ${fmtInt(t.sent)}${t.median_days != null ? ` · median ${plural(Math.round(t.median_days), "day")}` : ""}`),
+      tile("Lines not paid as sent", "grid", fmtInt(lineIssues), null, lineIssues ? [t.missing_lines ? `${fmtInt(t.missing_lines)} left off` : null, t.recoded_lines ? `${fmtInt(t.recoded_lines)} paid as another code` : null].filter(Boolean).join(" · ") : "Every answered line was decided as sent"),
+    ),
+  );
+
+  const listHost = el("section", { class: "rules-list ms-list", "aria-label": "What the matching found" });
+  const toolbar = el("div", { class: "toolbar wl-toolbar", role: "group", "aria-label": "Claim filters" });
+  const tableHost = el("section", { class: "card ck-table-card ms-table-card" });
+  page.append(listHost, el("div", { class: "ms-grid" }, msAgingCard(m), msPayersCard(m)));
+  if (m.claims.length) page.append(toolbar, tableHost);
+  const um = msUnmatchedCard(m);
+  if (um) page.append(um);
+  page.append(msMethodCard(m), intake);
+  Object.assign(msRefs, { listHost, toolbar, tableHost });
+  if (state.ms.view == null) state.ms.view = msDefaultView();
+  renderMsPatterns();
+  if (m.claims.length) {
+    buildMsToolbar();
+    renderMsTable();
+  }
+  buildMsIntake();
+  if (route.id) requestAnimationFrame(() => focusMsPattern(route.id));
+  return page;
+}
+
+function renderMsPatterns() {
+  const host = msRefs.listHost;
+  const m = matching();
+  host.textContent = "";
+  if (!m.patterns.length) {
+    host.appendChild(
+      el(
+        "div",
+        { class: "card empty-state up-clear" },
+        el("div", { class: "dz-icon" }, icon("checkCircle")),
+        el("h2", {}, "Every claim answered as sent"),
+        el("p", {}, `No claim is past its payer’s usual time, and every answered line was decided as sent. ${plural(m.totals.waiting, "claim")} are waiting, all on time.`),
+      ),
+    );
+    return;
+  }
+  host.append(...m.patterns.map((p, i) => msCard(p, i)));
+}
+
+function msCard(p, i) {
+  const kind = MS_KIND[p.kind] || MS_KIND.no_response;
+  const drift = p.drift ? driftById(p.drift) : null;
+  const unanswered = ["lost_batch", "no_response", "no_remittances", "slow"].includes(p.kind);
+  const rows = msRows().filter((r) => r.c.pattern === i);
+  const now = wlAsOf();
+  const oldestDue = rows.reduce((a, r) => (r.due != null && (a == null || r.due < a) ? r.due : a), null);
+  const pastFiling = unanswered ? rows.filter((r) => r.due != null && r.due < now).length : 0;
+  const sev = p.severity === "high" ? "high" : p.severity === "medium" ? "medium" : "low";
+  let evidence = null;
+  const codes = p.codes || [];
+  if (codes.length) {
+    const max = Math.max(...codes.map((c) => c.amount), 1);
+    evidence = el(
+      "div",
+      { class: "up-ev ms-ev", role: "table", "aria-label": "Lines by code" },
+      el("div", { class: "up-ev-row up-ev-head", role: "row" }, el("span", { role: "columnheader" }, p.kind === "recoded" ? "Billed → paid as" : "Code"), el("span", { role: "columnheader" }, p.kind === "recoded" ? "Allowed less than the code billed" : "Billed, with no decision"), el("span", { role: "columnheader", class: "num" }, "Lines"), el("span", { role: "columnheader", class: "num" }, p.kind === "recoded" ? "Less" : "Billed")),
+      ...codes.slice(0, 6).map((c) =>
+        el(
+          "div",
+          { class: "up-ev-row", role: "row" },
+          el("span", { class: "up-ev-code", role: "cell" }, el("b", { class: "mono" }, c.paid_as ? `${c.code} → ${c.paid_as}` : c.code), el("span", {}, procedureLabel(c.code))),
+          el("span", { class: "up-ev-bar", role: "cell" }, el("span", { class: "up-bar", "aria-hidden": "true" }, el("i", { style: { width: `${Math.max(2, (c.amount / max) * 100)}%` } }))),
+          el("span", { class: "num", role: "cell" }, fmtInt(c.lines)),
+          el("span", { class: "num strong", role: "cell" }, fmtMoney(c.amount)),
+        ),
+      ),
+      codes.length > 6 ? el("p", { class: "up-ev-more faint" }, `+ ${plural(codes.length - 6, "more code")}`) : null,
+    );
+  } else if (p.kind === "lost_batch" || (unanswered && rows.length)) {
+    const shown = rows.slice(0, 5);
+    evidence = el(
+      "div",
+      { class: "ms-claims-mini" },
+      ...shown.map((r) => el("div", { class: "ms-mini-row" }, el("span", { class: "mono strong" }, r.c.id), el("span", { class: "muted" }, r.c.dos ? `service ${fmtDate(r.c.dos)}` : ""), el("span", { class: "muted" }, r.c.sent_on ? `sent ${fmtDate(r.c.sent_on)}` : ""), el("span", { class: "num" }, fmtMoney(r.c.billed, { cents: true })))),
+      rows.length > shown.length ? el("p", { class: "up-ev-more faint" }, `+ ${plural(rows.length - shown.length, "more claim")}`) : null,
+    );
+  }
+  const moneyLabel = p.kind === "recoded" ? "allowed less than billed codes" : p.kind === "missing_lines" ? "billed with no decision" : p.kind === "slow" ? "billed, paid later than before" : "billed, never answered";
+  return el(
+    "article",
+    { class: `card rule up-card ms-card sev-${sev}`, "data-id": p.id, id: `claims-${p.id.replace(/[^A-Za-z0-9]+/g, "-")}` },
+    el(
+      "div",
+      { class: "rule-main" },
+      el(
+        "div",
+        { class: "rule-top" },
+        payerById(p.payer_id) ? el("a", { class: "rt-payer", href: `#/payer/${encodeURIComponent(p.payer_id)}` }, icon("building", "i xs"), p.payer) : el("span", { class: "rt-payer" }, icon("building", "i xs"), p.payer),
+        el("span", { class: "faint" }, "·"),
+        el("span", { class: "up-cause" }, icon(kind.icon, "i xs"), kind.label),
+        p.severity === "info" ? null : el("span", { class: `badge ${sev}` }, icon(SEV[sev].icon), p.severity === "high" ? "Act now" : "Follow up"),
+      ),
+      el("h2", {}, p.title),
+      el("p", { class: "up-detail" }, p.detail),
+      evidence,
+      el("div", { class: "rule-fix" }, icon("bulb", "i sm"), el("p", {}, el("b", {}, p.kind === "slow" ? "What to do. " : "Fix. "), p.fix)),
+    ),
+    el(
+      "aside",
+      { class: "rule-side" },
+      el("div", {}, el("div", { class: "rs-money" }, fmtMoney(p.amount)), el("div", { class: "rs-sub" }, moneyLabel)),
+      el(
+        "dl",
+        { class: "rs-facts" },
+        el("div", {}, el("dt", {}, p.kind === "recoded" || p.kind === "missing_lines" ? "Lines" : "Claims"), el("dd", {}, p.kind === "recoded" || p.kind === "missing_lines" ? `${fmtInt(p.lines)} on ${plural(p.claims, "claim")}` : fmtInt(p.claims))),
+        p.batch ? el("div", {}, el("dt", {}, "Batch"), el("dd", { class: "mono" }, p.batch)) : null,
+        el("div", {}, el("dt", {}, unanswered ? "Sent" : "Since"), el("dd", {}, p.since ? (p.last && p.last !== p.since ? `${fmtDate(p.since)} → ${fmtDate(p.last)}` : fmtDate(p.since, "long")) : "—")),
+        unanswered && oldestDue != null
+          ? el("div", {}, el("dt", {}, "Filing limit"), el("dd", {}, pastFiling ? `Passed for ${plural(pastFiling, "claim")}` : `${leftText(Math.round((oldestDue - now) / DAY))} for the oldest`))
+          : el("div", {}, el("dt", {}, "Oldest service"), el("dd", {}, p.oldest_dos ? fmtDate(p.oldest_dos) : "—")),
+      ),
+      el(
+        "div",
+        { class: "rs-actions" },
+        el("button", { class: "btn", type: "button", onclick: () => showMsPatternClaims(i) }, icon("table", "i sm"), `Show ${plural(p.claims, "claim")}`),
+        el("button", { class: "btn", type: "button", onclick: () => exportClaims(i) }, icon("download", "i sm"), "Export the list"),
+        el("button", { class: "btn ghost", type: "button", onclick: () => copyText(msCallList(p, rows)).then((ok) => ok !== false && toast("Claim list copied")) }, icon("copy", "i sm"), "Copy for a status call"),
+        drift ? el("a", { class: "btn ghost", href: `#/drift/${encodeURIComponent(drift.id)}` }, icon("activity", "i sm"), "See the slowdown") : null,
+      ),
+    ),
+  );
+}
+
+// A plain list to read out or paste into a portal's status request.
+function msCallList(p, rows) {
+  const lines = rows.map((r) => {
+    const c = r.c;
+    const bits = [c.id, c.dos ? `service ${c.dos}` : null, c.sent_on ? `sent ${c.sent_on}` : null, `billed ${cents(c.billed)}`, c.payer_claim_id ? `your claim ${c.payer_claim_id}` : null];
+    const odd = c.lines.filter((l) => l.status === "missing" || l.status === "recoded").map((l) => (l.paid_as ? `${lineName(l)} paid as ${l.paid_as}` : `${lineName(l)} has no decision`));
+    return `- ${bits.filter(Boolean).join(" · ")}${odd.length ? ` · ${odd.join(", ")}` : ""}`;
+  });
+  return [`${p.payer}: ${p.title}`, p.batch ? `Batch ${p.batch}${p.file ? ` in ${p.file}` : ""}` : null, "", ...lines].filter((x) => x !== null).join("\n");
+}
+
+function showMsPatternClaims(i) {
+  Object.assign(state.ms, { pattern: i, view: "all", payer: "all", q: "", shown: 50, open: new Set() });
+  if (msRefs?.search) msRefs.search.value = "";
+  msRefs.toolbar.textContent = "";
+  buildMsToolbar();
+  renderMsTable();
+  msRefs.tableHost.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+}
+
+function focusMsPattern(id) {
+  const card = msRefs?.listHost?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!card) return;
+  card.scrollIntoView({ block: "start", behavior: state.reduceMotion ? "auto" : "smooth" });
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 2200);
+}
+
+// Claims waiting, by days since sent: a bar per age, billed amount.
+function msAgingCard(m) {
+  const host = el("div", { class: "chart ms-aging" });
+  // Axis labels without the unit, which the axis note gives once.
+  const rows = m.aging.map((a) => ({ label: a.label.replace(/^Over (\d+) days$/, "$1+").replace(/ days$/, ""), long: a.label, value: a.billed, n: a.claims }));
+  // As tall as the payer table beside it, about a row per payer.
+  const height = Math.max(220, Math.min(420, 57 * m.payers.length + 40));
+  const card = chartCard({
+    title: "Waiting, by days since sent",
+    sub: `${plural(m.totals.waiting + m.totals.overdue, "claim")} not answered · ${fmtMoney(m.totals.waiting_billed + m.totals.overdue_billed)} billed`,
+    host,
+    draw: () => barChart(host, { rows, height, axis: (v) => fmtAxis(v, "money"), label: "Claims waiting by days since sent", unit: "days since sent", tip: (r) => [`${fmtMoney(r.value)} billed`, plural(r.n, "claim"), r.long] }),
+    table: () => ({ head: ["Days since sent", "Claims", "Billed"], rows: rows.map((r) => [r.long, fmtInt(r.n), fmtMoney(r.value)]), num: [1, 2] }),
+  });
+  return card;
+}
+
+function msPayersCard(m) {
+  const head = ["Payer", "Sent", "Answered", "Median days", "Overdue after", "Waiting", "Overdue"];
+  const rows = m.payers.map((p) => {
+    const slowed = p.slowed ? driftById(p.slowed.drift) : null;
+    const basis = p.basis === "sent" ? "" : p.basis === "service" ? " from service" : "";
+    return el(
+      "tr",
+      {},
+      el("td", {}, el("div", { class: "strong" }, p.known ? el("a", { href: `#/payer/${encodeURIComponent(p.payer_id)}` }, p.payer) : p.payer), slowed ? el("a", { class: "sub ms-slow", href: `#/drift/${encodeURIComponent(slowed.id)}` }, icon("activity", "i xs"), `Slower since ${fmtDate(p.slowed.onset)} (was ${p.slowed.before_after} days)`) : !p.known ? el("div", { class: "sub" }, "No remittances from this payer") : null),
+      el("td", { class: "num" }, fmtInt(p.sent)),
+      el("td", { class: "num" }, p.sent ? fmtPct(p.answered / p.sent, 1) : "—"),
+      el("td", { class: "num" }, p.median_days != null ? `${fmtInt(Math.round(p.median_days))}${basis}` : "—"),
+      el("td", { class: "num" }, el("span", { title: p.basis === "default" ? "No answers to learn from yet" : `Learned from ${plural(p.learned_from, "answer")}; corrected claims ${p.corrected_after} days` }, `${p.overdue_after} days`)),
+      el("td", { class: "num" }, p.waiting ? el("div", {}, fmtMoney(p.waiting_billed), el("div", { class: "sub" }, fmtInt(p.waiting))) : el("span", { class: "faint" }, "—")),
+      el("td", { class: "num" }, p.overdue ? el("div", { class: "strong" }, fmtMoney(p.overdue_billed), el("div", { class: "sub" }, fmtInt(p.overdue))) : el("span", { class: "faint" }, "—")),
+    );
+  });
+  return el(
+    "section",
+    { class: "card ms-payers" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Each payer’s time to answer"), el("p", { class: "card-sub" }, "Learned from the claims it answered: overdue past the time 95% of answers took, plus a quarter (at least a week). Corrected claims get their own, longer time."))),
+    el("div", { class: "table-x" }, el("table", { class: "data-table" }, el("thead", {}, el("tr", {}, ...head.map((h, i) => el("th", { class: i ? "num" : null }, h)))), el("tbody", {}, ...rows))),
+  );
+}
+
+function msFiltered(except) {
+  const f = state.ms;
+  const q = f.q.trim().toLowerCase();
+  return msRows().filter((r) => {
+    if (except !== "view" && f.view !== "all" && r.view !== f.view) return false;
+    if (f.payer !== "all" && r.c.payer_id !== f.payer) return false;
+    if (f.pattern != null && r.c.pattern !== f.pattern) return false;
+    if (q) {
+      const hay = `${r.c.id} ${r.c.payer_claim_id || ""} ${r.c.payer} ${r.c.batch} ${r.c.lines.map((l) => `${l.code} ${l.mods || ""}`).join(" ")}`.toLowerCase();
+      if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+    }
+    return true;
+  });
+}
+
+function buildMsToolbar() {
+  const host = msRefs.toolbar;
+  const f = state.ms;
+  const base = msFiltered("view");
+  const counts = { all: base.length };
+  for (const k of ["overdue", "issues", "waiting"]) counts[k] = base.filter((r) => r.view === k).length;
+  const redo = () => { f.shown = 50; host.textContent = ""; buildMsToolbar(); renderMsTable(); };
+  const seg = el(
+    "div",
+    { class: "seg wl-seg", role: "group", "aria-label": "Claims by status" },
+    ...Object.entries(MS_VIEWS).map(([k, label]) => el("button", { type: "button", "aria-pressed": f.view === k ? "true" : "false", onclick: () => { f.view = k; redo(); } }, label, el("span", { class: "n" }, fmtInt(counts[k])))),
+  );
+  const payers = [...new Set(msRows().map((r) => r.c.payer_id))];
+  const sel = el("select", { class: "select", "aria-label": "Filter by payer", onchange: (e) => { f.payer = e.target.value; redo(); } }, el("option", { value: "all" }, "All payers"), ...payers.map((id) => el("option", { value: id }, msPayerName(id))));
+  sel.value = f.payer;
+  const search = el("input", { class: "search-input", type: "search", placeholder: "Claim, batch, code…", "aria-label": "Search claims sent", value: f.q, oninput: (e) => { f.q = e.target.value; f.shown = 50; renderMsTable(); } });
+  const pat = f.pattern != null ? matching().patterns[f.pattern] : null;
+  host.append(
+    ...[
+      seg,
+      sel,
+      pat ? el("button", { class: "chip-filter", type: "button", title: pat.title, onclick: () => { f.pattern = null; f.view = msDefaultView(); redo(); } }, el("span", {}, pat.title), icon("x", "i xs")) : null,
+      el("div", { class: "search-wrap" }, icon("search", "i sm"), search),
+    ].filter(Boolean),
+  );
+  msRefs.search = search;
+}
+
+function msStatusPill(c) {
+  const s = MS_STATUS[c.status] || MS_STATUS.waiting;
+  return el("span", { class: `pill ${s.cls}` }, icon(s.icon, "i xs"), s.label);
+}
+
+function msFilingCell(r) {
+  if (r.left == null) return el("span", { class: "faint" }, msAnswered(r.c) ? "Answered" : "—");
+  const by = `by ${fmtDate(isoDay(r.due))}`;
+  if (r.left < 0) return el("div", {}, el("div", { class: "when" }, "Passed"), el("div", { class: "sub" }, "Resend with proof it was sent"));
+  return el("div", { class: r.left <= 14 ? "soon" : null }, el("div", { class: "when" }, r.left <= 14 ? icon("clock", "i xs") : null, leftText(r.left)), el("div", { class: "sub" }, by));
+}
+
+function renderMsTable() {
+  const host = msRefs?.tableHost;
+  if (!host) return;
+  host.textContent = "";
+  const f = state.ms;
+  const list = msFiltered();
+  const pat = f.pattern != null ? matching().patterns[f.pattern] : null;
+  const billed = sumOf(list, (r) => r.c.billed);
+  const n = list.length;
+  const title = { overdue: plural(n, "overdue claim"), waiting: `${plural(n, "claim")} waiting`, issues: `${plural(n, "claim")} answered, not as sent` }[f.view] || plural(n, "claim");
+  host.appendChild(
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("h3", { class: "card-title" }, title),
+        el("p", { class: "card-sub" }, list.length ? `${fmtMoney(billed)} billed${pat ? ` · ${pat.title}` : ""}. Oldest first; open a claim to see each line and what the payer did with it.` : "Open a claim to see each line and what the payer did with it."),
+      ),
+      list.length ? el("button", { class: "btn sm", type: "button", onclick: () => exportClaims(f.pattern, list) }, icon("download", "i sm"), "Export these") : null,
+    ),
+  );
+  if (!list.length) {
+    host.appendChild(el("div", { class: "wl-empty" }, icon(f.q ? "search" : "checkCircle"), el("p", {}, f.q || f.payer !== "all" ? "No claims match these filters." : f.view === "overdue" ? "No claim is past its payer’s usual time." : "No claims here.")));
+    return;
+  }
+  const out = [];
+  for (const r of list.slice(0, f.shown)) {
+    const c = r.c;
+    const open = f.open.has(c.key);
+    const toggle = () => { if (f.open.has(c.key)) f.open.delete(c.key); else f.open.add(c.key); renderMsTable(); host.querySelector(`[data-key="${CSS.escape(c.key)}"]`)?.focus(); };
+    const waitCell = msAnswered(c)
+      ? el("div", {}, el("div", {}, `Answered ${fmtDate(c.answered_on)}`), el("div", { class: "sub" }, `${plural(c.days, "day")} after sending`))
+      : el("div", { class: c.status === "overdue" ? "strong" : null }, el("div", {}, `${plural(c.days, "day")}${c.dated_by_service ? " since service" : ""}`), c.expected_by ? el("div", { class: "sub" }, `${c.status === "overdue" ? "expected by" : "expect by"} ${fmtDate(c.expected_by)}`) : null);
+    out.push(
+      el(
+        "tr",
+        { class: `ck-row${open ? " is-open" : ""}`, tabindex: 0, "data-key": c.key, "aria-expanded": open ? "true" : "false", onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
+        el("td", {}, el("div", { class: "strong mono" }, c.id), c.payer_claim_id ? el("div", { class: "sub mono" }, c.payer_claim_id) : c.submissions > 1 ? el("div", { class: "sub" }, `${c.submissions} submissions`) : null),
+        el("td", {}, c.payer),
+        el("td", {}, c.dos ? fmtDate(c.dos) : el("span", { class: "faint" }, "—")),
+        el("td", {}, c.sent_on ? el("div", {}, fmtDate(c.sent_on), el("div", { class: "sub mono" }, c.batch)) : el("span", { class: "faint" }, "—")),
+        el("td", { class: "num" }, cents(c.billed)),
+        el("td", {}, msStatusPill(c), c.issues.filter((x) => x !== "no_response").length ? el("div", { class: "ms-issues" }, ...c.issues.filter((x) => x !== "no_response").map((x) => el("span", { class: "token" }, MS_ISSUE[x] || x))) : null),
+        el("td", {}, waitCell),
+        el("td", {}, msFilingCell(r)),
+        el("td", { class: "chev" }, icon("right", "i sm")),
+      ),
+    );
+    if (open) out.push(el("tr", { class: "ck-detail-row" }, el("td", { colspan: 9 }, msClaimDetail(r))));
+  }
+  host.appendChild(
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table wl-table ck-table ms-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Claim"), el("th", {}, "Payer"), el("th", {}, "Service"), el("th", {}, "Sent"), el("th", { class: "num" }, "Billed"), el("th", {}, "Status"), el("th", {}, "Time"), el("th", {}, "Filing limit"), el("th", { "aria-label": "Open" }))),
+        el("tbody", {}, ...out),
+      ),
+    ),
+  );
+  if (list.length > f.shown) host.appendChild(el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { f.shown += 200; renderMsTable(); } }, `Show more (${fmtInt(list.length - f.shown)} remaining)`)));
+}
+
+function msLineWhy(l) {
+  if (l.status === "recoded") return `Billed ${l.code}; the payer decided it as ${l.paid_as}${l.reported ? " and said so on the remittance (SVC06)" : " (a line of the same day, not reported as a recode)"}. Allowed ${cents(l.allowed || 0)}${l.expected != null ? `, where ${l.code} would have been allowed ${cents(l.expected)}` : ""}.`;
+  if (l.status === "missing") return "No remittance has a decision on this line, paid or denied, though the rest of the claim was decided.";
+  if (l.status === "denied") return l.reason ? `Denied: ${l.reason}.` : "Denied.";
+  if (l.status === "paid") return `Allowed ${cents(l.allowed || 0)}, paid ${cents(l.paid || 0)}.`;
+  return "Waiting for the payer’s decision.";
+}
+
+function msClaimDetail(r) {
+  const c = r.c;
+  const m = matching();
+  const p = c.pattern != null ? m.patterns[c.pattern] : null;
+  const fact = (k, v) => (v ? el("div", {}, el("dt", {}, k), el("dd", {}, v)) : null);
+  const facts = el(
+    "dl",
+    { class: "ms-facts" },
+    fact("Sent", c.sent_on ? fmtDate(c.sent_on, "long") : "Date not in the file (counted from the date of service)"),
+    fact("Batch", el("span", { class: "mono" }, `${c.batch} · ${c.file}`)),
+    c.submissions > 1 ? fact("Submissions", `${c.submissions}: the latest corrects the first`) : null,
+    msAnswered(c) ? fact("Answered", `${fmtDate(c.answered_on, "long")}${c.answered_by ? ` by ${c.answered_by}` : ""}`) : fact("Expected by", c.expected_by ? fmtDate(c.expected_by, "long") : null),
+    c.payer_claim_id ? fact("Payer’s claim number", el("span", { class: "mono" }, c.payer_claim_id)) : null,
+    !msAnswered(c) && r.due != null ? fact("Filing limit", `${fmtDate(isoDay(r.due), "long")} (${filingDays(c.payer_id)} days from service)`) : null,
+  );
+  const lineBlock = (l, i) => {
+    const s = MS_LINE[l.status] || MS_LINE.waiting;
+    return el(
+      "div",
+      { class: "ck-line ms-line" },
+      el(
+        "div",
+        { class: "l-head" },
+        el("span", { class: "l-n" }, String(i + 1)),
+        el("span", { class: "code-chip" }, lineName(l)),
+        el("span", { class: "muted" }, procedureLabel(l.code)),
+        el("span", { class: `pill ${s.cls}` }, icon(s.icon, "i xs"), l.status === "recoded" ? `Paid as ${l.paid_as}` : s.label),
+        el("span", { class: "l-money" }, `${fmtInt(l.units)} unit${l.units === 1 ? "" : "s"} · billed ${cents(l.billed)}${l.paid != null ? ` · paid ${cents(l.paid)}` : ""}`),
+      ),
+      el("p", { class: "up-why" }, icon(s.icon, "i xs"), el("span", {}, msLineWhy(l))),
+    );
+  };
+  return el("div", { class: "ck-detail ms-detail" }, facts, ...c.lines.map(lineBlock), p ? el("p", { class: "ms-pat-link" }, el("a", { href: msUrl(p) }, p.title.replace(/\.$/, ""), " →")) : null);
+}
+
+function msUnmatchedCard(m) {
+  const u = m.unmatched;
+  if (!u.claims) return null;
+  return el(
+    "section",
+    { class: "card ms-unmatched" },
+    el(
+      "div",
+      { class: "card-head" },
+      el("div", {}, el("h3", { class: "card-title" }, `${plural(u.claims, "paid claim")} with no claim sent on file`), el("p", { class: "card-sub" }, `${fmtMoney(u.paid)} paid. Sent on paper or through another clearinghouse, or the claim number changed. Add those claims to match them; nothing is wrong with the payment.`)),
+    ),
+    el("div", { class: "ms-chips" }, ...u.by_payer.map((p) => el("span", { class: "token" }, `${p.payer} · ${fmtInt(p.claims)}`))),
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Claim"), el("th", {}, "Payer"), el("th", {}, "Service"), el("th", {}, "Paid on"), el("th", { class: "num" }, "Billed"), el("th", { class: "num" }, "Paid"))),
+        el("tbody", {}, ...u.rows.slice(0, 12).map((x) => el("tr", {}, el("td", {}, el("div", { class: "mono strong" }, x.id), el("div", { class: "sub mono" }, x.payer_claim_id)), el("td", {}, x.payer), el("td", {}, x.dos ? fmtDate(x.dos) : "—"), el("td", {}, fmtDate(x.remit)), el("td", { class: "num" }, cents(x.billed)), el("td", { class: "num" }, cents(x.paid))))),
+      ),
+    ),
+    u.claims > 12 ? el("p", { class: "faint ms-more" }, `${plural(u.claims - 12, "more claim")} in the export.`) : null,
+  );
+}
+
+function msMethodCard(m) {
+  return el(
+    "section",
+    { class: "card ms-method" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "How claims are matched"), el("p", { class: "card-sub" }, "The same in the browser, the dashboard and the command line (payer-drift match)."))),
+    el("div", { class: "ms-method-body" }, ...m.method.split(/\n\n+/).map((para) => el("p", {}, para))),
+  );
+}
+
+function buildMsIntake() {
+  const host = msRefs.intake;
+  const r = state.report;
+  const server = state.mode === "server";
+  const canRead = server || state.engine !== "missing";
+  const demo = r.meta.synthetic;
+  const progress = el("i", {});
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, !canRead ? "This copy of the dashboard can’t read files where it’s open now." : demo ? "The demo practice’s claims sent are loaded. Drop yours with your remittances." : "837 files or a claims CSV with the date each claim was sent");
+  const ui = { status, progress, dz: null };
+  const take = (files) => addFiles(files, ui, false);
+  const pick = () => {
+    const input = el("input", { type: "file", multiple: true, accept: ".837,.edi,.x12,.txt,.dat,.clm,.csv,.tsv,.835,.era,text/csv,text/plain", style: { display: "none" }, onchange: (e) => { take([...e.target.files]); input.remove(); } });
+    document.body.appendChild(input);
+    input.click();
+  };
+  const dz = el(
+    "div",
+    {
+      class: `dropzone${canRead ? "" : " disabled"}`,
+      ondragover: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.add("over"); },
+      ondragleave: () => dz.classList.remove("over"),
+      ondrop: (e) => { if (!canRead) return; e.preventDefault(); dz.classList.remove("over"); dropped(e.dataTransfer).then(take); },
+    },
+    el("div", { class: "dz-icon" }, icon("file")),
+    el("h4", {}, canRead ? "Drop the claims you sent" : "Reading files needs the live dashboard"),
+    status,
+    canRead
+      ? el("div", { class: "btn-row" }, el("button", { class: "btn primary", type: "button", onclick: pick }, icon("file", "i sm"), "Choose files"), el("button", { class: "btn", type: "button", onclick: downloadClaimsTemplate }, icon("download", "i sm"), "Claims template"))
+      : el("p", { class: "muted" }, "Open the ", el("a", { href: LIVE_DEMO_URL.replace("#/data", "#/claims"), target: "_blank", rel: "noopener" }, "live demo"), ", or run ", el("code", {}, "payer-drift serve"), " on your computer."),
+    el("div", { class: "progress" }, progress),
+  );
+  ui.dz = dz;
+  const row = (what, where) => el("tr", {}, el("td", {}, what), el("td", { class: "mono example" }, where));
+  host.append(
+    el("div", { class: "intake-drop" }, dz, el("div", { class: "privacy-note" }, icon("lock", "i sm"), el("span", {}, el("strong", {}, server ? "Stays on this computer. " : "Stays in your browser. "), "Claims are matched where your remittances are read. Patient names and member IDs in an 837 are never read."))),
+    el(
+      "div",
+      { class: "up-cols" },
+      el("h4", {}, "What is read"),
+      el("p", { class: "muted" }, "From 837P files, the batches your clearinghouse accepted. A claims CSV works too: the claim check’s template, with a column for the date each claim was sent (submitted, sent or bill date)."),
+      el(
+        "div",
+        { class: "table-x" },
+        el(
+          "table",
+          { class: "data-table col-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "What"), el("th", {}, "837 segment or CSV column"))),
+          el(
+            "tbody",
+            {},
+            row("Claim number (matched to the remittance’s CLP01)", "CLM01 · claim_id"),
+            row("Payer", "NM1*PR · payer_name, payer_id"),
+            row("Date sent", "BHT04, else GS04 · submitted"),
+            row("Batch", "BHT03, else ISA13"),
+            row("Corrected or voided, and the claim it replaces", "CLM05-3 (7, 8) · REF*F8"),
+            row("Lines: code, modifiers, units, billed, date of service", "SV1, DTP*472 · procedure_code, …"),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+// Every line of the claims listed, or of one pattern, for a status request.
+function exportClaims(patternIndex, rows) {
+  const m = matching();
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const head = ["payer", "payer_id", "claim", "sent_on", "batch", "file", "date_of_service", "claim_billed", "status", "issues", "days", "expected_by", "filing_deadline", "answered_on", "payer_claim_id", "procedure_code", "modifiers", "units", "billed", "line_status", "paid_as", "allowed", "paid", "expected_allowed", "detail"];
+  const list = rows || msRows().filter((r) => patternIndex == null || r.c.pattern === patternIndex);
+  const out = [];
+  for (const r of list) {
+    const c = r.c;
+    for (const l of c.lines) {
+      out.push([c.payer, c.payer_id, c.id, c.sent_on || "", c.batch, c.file, c.dos || "", c.billed.toFixed(2), c.status, c.issues.join(" "), c.days, c.expected_by || "", r.due != null && !msAnswered(c) ? isoDay(r.due) : "", c.answered_on || "", c.payer_claim_id || "", l.code, (l.mods || "").replace(/:/g, " "), l.units, l.billed.toFixed(2), l.status, l.paid_as || "", l.allowed != null ? l.allowed.toFixed(2) : "", l.paid != null ? l.paid.toFixed(2) : "", l.expected != null ? l.expected.toFixed(2) : "", msLineWhy(l)]);
+    }
+  }
+  const p = patternIndex != null ? m.patterns[patternIndex] : null;
+  const slug = p ? `${p.payer}-${p.kind}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "follow-up";
+  saveCsv([head, ...out].map((row) => row.map(esc).join(",")).join("\n"), `claims-${slug}.csv`);
+  toast(`${plural(list.length, "claim")} exported`);
+}
+
+function openFilingSettings() {
+  if (document.querySelector(".modal-backdrop")) return;
+  const prevFocus = document.activeElement;
+  const s = work.data.settings;
+  const payers = matching()?.payers || [];
+  const close = () => { backdrop.remove(); prevFocus?.focus?.(); };
+  const base = s.filing_days || 90;
+  const days = el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, value: base, "aria-label": "Default filing limit in days", required: "" });
+  const per = payers.map((p) => ({ p, input: el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, placeholder: String(base), value: s.payer_filing?.[p.payer_id] || "", "aria-label": `Filing limit for ${p.payer}` }) }));
+  days.addEventListener("input", () => { for (const x of per) x.input.placeholder = days.value || "90"; });
+  const form = el(
+    "form",
+    { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": "Filing limits", onsubmit: async (e) => {
+      e.preventDefault();
+      const d = Math.round(Number(days.value));
+      if (!(d >= 1 && d <= 3650)) { days.focus(); return; }
+      const payer_filing = {};
+      for (const { p, input } of per) { const v = Math.round(Number(input.value)); if (input.value !== "" && v >= 1 && v <= 3650 && v !== d) payer_filing[p.payer_id] = v; }
+      if (await work.put({}, { ...work.data.settings, filing_days: d, payer_filing })) toast("Filing limits saved");
+      close();
+      render({ keepScroll: true });
+    } },
+    el("div", { class: "modal-head" }, el("h3", {}, "Filing limits"), el("button", { class: "icon-btn", type: "button", "aria-label": "Close", onclick: close }, icon("x"))),
+    el("p", { class: "muted" }, "Days from the date of service to get a claim to the payer. Commercial payers often allow 90 to 180 days, Medicare a year; check each contract. A claim sent in time but never received can usually still be resent with the clearinghouse’s acceptance report as proof."),
+    el("label", { class: "fld row" }, el("span", {}, "Every payer, unless set below"), days, el("span", { class: "faint" }, "days")),
+    el("div", { class: "per-payer" }, ...per.map(({ p, input }) => el("label", { class: "fld row" }, el("span", {}, p.payer), input, el("span", { class: "faint" }, "days")))),
+    el("p", { class: "faint small" }, icon(work.backend === "server" ? "database" : "lock", "i xs"), " ", work.where(), "."),
+    el("div", { class: "modal-foot" }, el("span", { style: { flex: 1 } }), el("button", { class: "btn", type: "button", onclick: close }, "Cancel"), el("button", { class: "btn primary", type: "submit" }, "Save")),
+  );
+  const backdrop = el("div", { class: "modal-backdrop", onclick: (e) => { if (e.target === backdrop) close(); }, onkeydown: (e) => { if (e.key === "Escape") { e.preventDefault(); close(); } } }, form);
+  document.body.appendChild(backdrop);
+  days.focus();
+  days.select();
+}
+
+function claimsStrip() {
+  const m = matching();
+  if (!m?.ready) return null;
+  const t = m.totals;
+  const act = m.patterns.filter((p) => p.severity !== "info");
+  if (!t.overdue && !act.length) return null;
+  const batches = m.patterns.filter((p) => p.kind === "lost_batch").length;
+  const lines = t.missing_lines + t.recoded_lines;
+  return el(
+    "a",
+    { class: "card wl-strip ms-strip", href: "#/claims" },
+    el("span", { class: "ws-icon" }, icon("file")),
+    el(
+      "span",
+      { class: "ws-text" },
+      el("strong", {}, t.overdue ? `${plural(t.overdue, "claim")} sent and never answered · ${fmtMoney(t.overdue_billed)}` : `${plural(lines, "line")} not paid as sent`),
+      el("span", {}, [batches ? plural(batches, "batch never answered", "batches never answered") : null, lines && t.overdue ? `${plural(lines, "line")} not paid as sent` : null, `${plural(t.waiting, "claim")} waiting on time`].filter(Boolean).join(" · ")),
+    ),
+    el("span", { class: "btn" }, "See claims sent", icon("arrowRight", "i sm")),
+  );
+}
+
+function driftClaimsLink(d) {
+  const m = matching();
+  const i = m?.patterns.findIndex((p) => p.drift === d.id);
+  if (i == null || i < 0) return null;
+  const p = m.patterns[i];
+  return el(
+    "a",
+    { class: "dh-drift as-btn", href: msUrl(p) },
+    icon("file", "i sm"),
+    el("span", {}, el("strong", {}, `${p.title}. `), `${fmtMoney(p.amount)} billed. They aren’t overdue yet: the overdue line allows for the slowdown.`),
+    icon("arrowRight", "i sm"),
+  );
+}
+
+function payerClaimsCard(p) {
+  const m = matching();
+  const row = m?.payers.find((x) => x.payer_id === p.id);
+  if (!row) return null;
+  const pats = m.patterns.filter((x) => x.payer_id === p.id);
+  return el(
+    "section",
+    { class: "card payer-claims", style: { marginTop: "18px" } },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Claims sent"), el("p", { class: "card-sub" }, `${fmtInt(row.sent)} sent · ${row.median_days != null ? `answers in ${plural(Math.round(row.median_days), "day")} (median), overdue after ${row.overdue_after} days` : `overdue after ${row.overdue_after} days`} · ${fmtInt(row.waiting)} waiting${row.overdue ? ` · ${fmtInt(row.overdue)} overdue (${fmtMoney(row.overdue_billed)})` : ""}`))),
+    pats.length
+      ? el("div", { class: "mini-drifts" }, ...pats.map((x) => el("a", { class: "mini-drift", href: msUrl(x) }, el("span", { class: "mr-icon" }, icon((MS_KIND[x.kind] || MS_KIND.no_response).icon, "i sm")), el("span", {}, el("div", { class: "t" }, x.title), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${fmtMoney(x.amount)} · ${plural(x.claims, "claim")}`)))))
+      : null,
+  );
+}
+
+/* ============================================================= analytics */
+
+let anRefs = null;
+
+const AN_RANGES = [[3, "3 months"], [6, "6 months"], [12, "12 months"], ["all", "All"]];
+const SLOTS = 8;
+
+const analytics = () => state.report.analytics || null;
+const anField = (name) => analytics().fields.indexOf(name);
+const monthMs = (key) => { const [y, m] = key.split("-").map(Number); return Date.UTC(y, m - 1, 1); };
+const monthName = (key, long) => { const [y, m] = key.split("-").map(Number); return long ? `${MONTHS_LONG[m - 1]} ${y}` : `${MONTHS[m - 1]} ’${String(y).slice(2)}`; };
+const monthShort = (key, i) => { const [y, m] = key.split("-").map(Number); return m === 1 || i === 0 ? `${MONTHS[m - 1]} ’${String(y).slice(2)}` : MONTHS[m - 1]; };
+
+// Payer colors follow the payer, in the fixed order of the analytics
+// (most paid first). Past the palette, payers share one "Other".
+function anSeriesOf(idx) {
+  const a = analytics();
+  const many = a.payers.length > SLOTS;
+  const own = many ? SLOTS - 1 : SLOTS;
+  const out = [];
+  const other = [];
+  for (const i of idx) {
+    if (i < own) out.push({ name: a.payers[i].name, id: a.payers[i].id, color: `var(--c${i + 1})`, idx: [i] });
+    else other.push(i);
+  }
+  if (other.length) out.push({ name: other.length === 1 ? a.payers[other[0]].name : `${other.length} other payers`, id: "other", color: "var(--neutral)", idx: other });
+  return out;
+}
+
+function anPeriod() {
+  const a = analytics();
+  const from = toMs(a.from), through = toMs(a.through);
+  const complete = a.months.map((k) => {
+    const [y, m] = k.split("-").map(Number);
+    return from <= Date.UTC(y, m - 1, 1) && through >= Date.UTC(y, m, 0);
+  });
+  let last = complete.lastIndexOf(true);
+  let first = complete.indexOf(true);
+  if (last < 0) { last = a.months.length - 1; first = 0; }
+  const avail = last - first + 1;
+  const n = state.an.range === "all" ? avail : Math.min(state.an.range, avail);
+  const start = last - n + 1;
+  const pn = Math.min(n, start - first);
+  return { start, end: last, n, prev: pn >= Math.ceil(n / 2) && pn > 0 ? { start: start - pn, end: start - 1, n: pn } : null, partial: last < a.months.length - 1 ? a.months[a.months.length - 1] : null, partialFirst: start === first && first > 0 ? a.months[0] : null };
+}
+
+function anPayerIdx() {
+  const a = analytics();
+  const all = a.payers.map((_, i) => i);
+  return state.an.payer === "all" ? all : all.filter((i) => a.payers[i].id === state.an.payer);
+}
+
+function anTotals(idx, m0, m1) {
+  const a = analytics();
+  const t = Object.fromEntries(a.fields.map((f) => [f, 0]));
+  const hist = a.day_edges.map(() => 0);
+  for (const p of idx) {
+    for (let m = m0; m <= m1; m++) {
+      const row = a.cells[p][m];
+      a.fields.forEach((f, k) => { t[f] += row[k]; });
+      a.days[p][m].forEach((v, k) => { hist[k] += v; });
+    }
+  }
+  t.hist = hist;
+  t.median = histMedian(hist, a.day_edges);
+  t.clean_rate = t.claims ? t.clean / t.claims : null;
+  t.denial_rate = t.claims ? t.denied_claims / t.claims : null;
+  return t;
+}
+
+function histMedian(hist, edges) {
+  const n = hist.reduce((s, v) => s + v, 0);
+  if (!n) return null;
+  let acc = 0;
+  for (let k = 0; k < hist.length; k++) {
+    if (acc + hist[k] >= n / 2) {
+      const lo = edges[k], hi = edges[k + 1] ?? edges[k];
+      return lo + ((n / 2 - acc) / Math.max(1, hist[k])) * (hi - lo);
+    }
+    acc += hist[k];
+  }
+  return edges[edges.length - 1];
+}
+
+// The change from the earlier period: sums per month, rates in points.
+function anDelta(cur, prev, kind, upIsGood, per) {
+  if (prev == null || cur == null) return null;
+  let diff, text;
+  if (kind === "money" || kind === "count") {
+    if (!prev) return null;
+    diff = cur / prev - 1;
+    text = `${fmtPct(Math.abs(diff), 1)}${per ? " a month" : ""}`;
+  } else if (kind === "rate") {
+    diff = cur - prev;
+    text = `${(Math.abs(diff) * 100).toFixed(1)} pts`;
+  } else {
+    diff = cur - prev;
+    text = plural(Math.round(Math.abs(diff) * 10) / 10, "day");
+  }
+  if (Math.abs(diff) < (kind === "rate" ? 0.0005 : kind === "days" ? 0.25 : 0.0005)) return { node: el("span", { class: "an-delta" }, "No change"), better: null };
+  const up = diff > 0;
+  const better = up === upIsGood;
+  return { node: el("span", { class: `an-delta ${better ? "better" : "worse"}`, title: better ? "Better than before" : "Worse than before" }, icon(up ? "arrowUp" : "arrowDown", "i xs"), el("b", {}, text)), better };
+}
+
+function analyticsPage() {
+  const a = analytics();
+  const page = el("main", { class: "page an-page", id: "main" });
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("activity", "i sm"), "Analytics"),
+        el("h1", {}, "How the practice ", el("em", {}, "gets paid"), "."),
+        el("p", {}, "Payments, first-pass results, denials and time to payment, month by month and payer by payer, from the remittances themselves. Months are counted by the date the remittance was paid."),
+      ),
+    ),
+  );
+  if (!a?.ready) {
+    page.appendChild(el("div", { class: "card empty-state" }, el("h2", {}, "No analytics yet"), el("p", {}, a ? "Add remittances on the Data page to see them here." : "This report was made by an older version of Payer Drift.")));
+    return page;
+  }
+  const filters = el("div", { class: "toolbar an-filters", role: "group", "aria-label": "Analytics filters" });
+  const body = el("div", { class: "an-body" });
+  page.append(filters, body);
+  anRefs = { page, filters, body };
+  buildAnFilters();
+  renderAnalytics();
+  return page;
+}
+
+function buildAnFilters() {
+  const host = anRefs.filters;
+  const a = analytics();
+  host.textContent = "";
+  const f = state.an;
+  const redo = () => { buildAnFilters(); renderAnalytics(); };
+  const seg = el(
+    "div",
+    { class: "seg", role: "group", "aria-label": "Period" },
+    ...AN_RANGES.map(([k, label]) => el("button", { type: "button", "aria-pressed": f.range === k ? "true" : "false", onclick: () => { f.range = k; redo(); } }, label)),
+  );
+  const sel = el("select", { class: "select", "aria-label": "Payer", onchange: (e) => { f.payer = e.target.value; redo(); } }, el("option", { value: "all" }, "All payers"), ...a.payers.map((p) => el("option", { value: p.id }, p.name)));
+  sel.value = f.payer;
+  const per = anPeriod();
+  host.append(
+    seg,
+    sel,
+    el(
+      "p",
+      { class: "an-range faint" },
+      icon("clock", "i xs"),
+      `${monthName(a.months[per.start], true)} to ${monthName(a.months[per.end], true)}`,
+      per.prev ? ` · compared with the ${per.prev.n === 1 ? "month" : `${per.prev.n} months`} before` : " · no earlier months to compare",
+      per.partial ? ` · ${monthName(per.partial, true).split(" ")[0]} isn’t counted until it ends (data through ${fmtDate(a.through)})` : "",
+      per.partialFirst ? ` · ${monthName(per.partialFirst, true)} isn’t counted: the remittances start on ${fmtDate(a.from)}` : "",
+    ),
+  );
+}
+
+function renderAnalytics() {
+  const a = analytics();
+  const host = anRefs.body;
+  host.textContent = "";
+  const per = anPeriod();
+  const idx = anPayerIdx();
+  const cur = anTotals(idx, per.start, per.end);
+  const prev = per.prev ? anTotals(idx, per.prev.start, per.prev.end) : null;
+  const perMonth = (t, n, f) => (t ? t[f] / n : null);
+  const unequal = per.prev && per.prev.n !== per.n;
+  const tile = (label, ic, value, small, sub, delta) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, delta ? delta.node : null, el("span", {}, sub)));
+  const vs = per.prev ? "vs before" : "";
+  host.appendChild(
+    el(
+      "section",
+      { class: "kpis an-kpis", "aria-label": "Figures for the period" },
+      tile("Paid", "dollar", fmtMoney(cur.paid), null, per.prev ? vs : `${fmtMoney(cur.paid / per.n)} a month`, anDelta(perMonth(cur, per.n, "paid"), perMonth(prev, per.prev?.n, "paid"), "money", true, unequal)),
+      tile("Claims decided", "file", fmtInt(cur.claims), null, per.prev ? vs : "first decisions", anDelta(perMonth(cur, per.n, "claims"), perMonth(prev, per.prev?.n, "claims"), "count", true, unequal)),
+      tile("Clean the first time", "checkCircle", cur.clean_rate != null ? fmtPct(cur.clean_rate, 1) : "—", null, per.prev ? vs : "no denial on any line", anDelta(cur.clean_rate, prev?.clean_rate, "rate", true)),
+      tile("Denial rate", "ban", cur.denial_rate != null ? fmtPct(cur.denial_rate, 1) : "—", null, per.prev ? vs : "of claims, first decisions", anDelta(cur.denial_rate, prev?.denial_rate, "rate", false)),
+      tile("Days to pay", "clock", cur.median != null ? fmtInt(Math.round(cur.median)) : "—", "median", per.prev ? vs : "from service to payment", anDelta(cur.median, prev?.median, "days", false)),
+      tile("Recovered", "rotate", fmtMoney(cur.recovered), null, per.prev ? vs : `${plural(cur.recovered_claims, "claim")} paid again`, anDelta(perMonth(cur, per.n, "recovered"), perMonth(prev, per.prev?.n, "recovered"), "money", true, unequal)),
+    ),
+  );
+
+  const series = anSeriesOf(idx);
+  const months = a.months.slice(per.start, per.end + 1);
+  const legend = series.length > 1 ? el("div", { class: "legend an-legend", "aria-label": "Payers" }, ...series.map((s) => el("span", {}, el("i", { class: "sw", style: { background: s.color } }), s.name))) : null;
+  const sumOver = (s, m, f) => s.idx.reduce((acc, p) => acc + a.cells[p][m][anField(f)], 0);
+
+  // Paid by month, stacked by payer.
+  const paidHost = el("div", { class: "chart" });
+  const paidSeries = series.map((s) => ({ ...s, values: months.map((_, j) => sumOver(s, per.start + j, "paid")) }));
+  const paidCard = chartCard({
+    title: "Paid by month",
+    sub: `${fmtMoney(cur.paid)} in ${per.n === 1 ? "one month" : `${per.n} months`}${series.length > 1 ? ", by payer" : ""}`,
+    legend,
+    host: paidHost,
+    draw: () => stackedBars(paidHost, { months, series: paidSeries, height: 260, label: "Paid by month", fmt: (v) => fmtMoney(v), axis: (v) => fmtAxis(v, "money") }),
+    table: () => ({ head: ["Month", ...paidSeries.map((s) => s.name), ...(paidSeries.length > 1 ? ["Total"] : [])], rows: months.map((k, j) => [monthName(k, true), ...paidSeries.map((s) => fmtMoney(s.values[j])), ...(paidSeries.length > 1 ? [fmtMoney(sumOf(paidSeries, (s) => s.values[j]))] : [])]), num: paidSeries.map((_, i) => i + 1).concat(paidSeries.length > 1 ? [paidSeries.length + 1] : []) }),
+  });
+
+  // Days to pay, as a distribution.
+  const daysHost = el("div", { class: "chart" });
+  const edges = a.day_edges;
+  const dayRows = cur.hist.map((v, k) => ({ label: k === edges.length - 1 ? `${edges[k]}+` : `${edges[k]}–${edges[k + 1] - 1}`, value: v, n: v, from: edges[k], to: edges[k + 1] }));
+  const totalDays = sumOf(dayRows, (r) => r.value) || 1;
+  const within30 = sumOf(dayRows.filter((r) => r.to != null && r.to <= 30), (r) => r.value) / totalDays;
+  const daysCard = chartCard({
+    title: "Days from service to payment",
+    sub: cur.median != null ? `Median ${plural(Math.round(cur.median), "day")} · ${fmtPct(within30, 0)} paid within 30 days` : "No dates of service",
+    host: daysHost,
+    draw: () => barChart(daysHost, { rows: dayRows, dense: true, height: 260, axis: (v) => fmtInt(v), label: "Claims by days to payment", unit: "days from service", marker: cur.median != null ? { at: cur.median, edges, label: `Median ${Math.round(cur.median)} days` } : null, tip: (r) => [`${fmtInt(r.value)} claims`, `${fmtPct(r.value / totalDays, 1)} of claims`, `${r.label} days`] }),
+    table: () => ({ head: ["Days", "Claims", "Share"], rows: dayRows.map((r) => [r.label, fmtInt(r.value), fmtPct(r.value / totalDays, 1)]), num: [1, 2] }),
+  });
+
+  // Denial rate by month, a line per payer.
+  const rateHost = el("div", { class: "chart" });
+  const rateSeries = series.map((s) => ({ ...s, values: months.map((_, j) => { const n = sumOver(s, per.start + j, "claims"); return n >= 5 ? sumOver(s, per.start + j, "denied_claims") / n : null; }) }));
+  const overall = series.length > 1 ? months.map((_, j) => { const t = anTotals(idx, per.start + j, per.start + j); return t.claims ? t.denied_claims / t.claims : null; }) : null;
+  const rateCard = chartCard({
+    title: "Denial rate by month",
+    sub: `Share of claims with a denial on any line, first decisions${overall ? " · dashed: all payers" : ""}`,
+    legend: legend ? legend.cloneNode(true) : null,
+    host: rateHost,
+    draw: () => multiLine(rateHost, { months, series: rateSeries, overall, height: 260, label: "Denial rate by month" }),
+    table: () => ({ head: ["Month", ...rateSeries.map((s) => s.name), ...(overall ? ["All payers"] : [])], rows: months.map((k, j) => [monthName(k, true), ...rateSeries.map((s) => (s.values[j] == null ? "—" : fmtPct(s.values[j], 1))), ...(overall ? [overall[j] == null ? "—" : fmtPct(overall[j], 1)] : [])]), num: rateSeries.map((_, i) => i + 1).concat(overall ? [rateSeries.length + 1] : []) }),
+  });
+
+  const sent = anSentCard(per, idx);
+  host.append(el("div", { class: "an-grid" }, paidCard, rateCard));
+  host.append(anCausesCard(idx, per, cur));
+  host.append(el("div", { class: `an-grid${sent ? "" : " one"}` }, daysCard, sent));
+  host.append(anPayersCard(per));
+  host.append(anCodesCard(idx, per));
+}
+
+// A chart card with a chart or a table view of the same numbers.
+function chartCard({ title, sub, legend, host, draw, table }) {
+  let mode = "chart";
+  const body = el("div", { class: "cc-body" });
+  const tableView = () => {
+    const t = table();
+    return el("div", { class: "table-x cc-table" }, el("table", { class: "data-table" }, el("thead", {}, el("tr", {}, ...t.head.map((h, i) => el("th", { class: t.num.includes(i) ? "num" : null }, h)))), el("tbody", {}, ...t.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: t.num.includes(i) ? "num" : null }, v)))))));
+  };
+  const show = () => {
+    body.textContent = "";
+    if (mode === "chart") body.append(...[legend, host].filter(Boolean));
+    else body.append(tableView());
+    btns.forEach((b) => b.setAttribute("aria-pressed", b.dataset.mode === mode ? "true" : "false"));
+  };
+  const btns = ["chart", "table"].map((k) => el("button", { type: "button", "data-mode": k, "aria-pressed": k === mode ? "true" : "false", onclick: () => { mode = k; show(); } }, icon(k === "chart" ? "activity" : "table", "i xs"), k === "chart" ? "Chart" : "Table"));
+  const card = el(
+    "section",
+    { class: "card an-chart" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, title), sub ? el("p", { class: "card-sub" }, sub) : null), el("div", { class: "seg sm", role: "group", "aria-label": `${title}: chart or table` }, ...btns)),
+    body,
+  );
+  body.append(...[legend, host].filter(Boolean));
+  // Draw once the chart has a width, and again when the width changes.
+  let drawnAt = 0;
+  new ResizeObserver(() => {
+    const w = Math.round(host.clientWidth);
+    if (mode !== "chart" || !w || w === drawnAt) return;
+    drawnAt = w;
+    draw();
+  }).observe(host);
+  return card;
+}
+
+const barPath = (x, y, w, h, r = 4) => {
+  if (h <= 0 || w <= 0) return "";
+  r = Math.min(r, w / 2, h);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+};
+
+function chartFrame(host, height, label, lo, hi, axis, leftPad = 54, bottom = 28) {
+  host.textContent = "";
+  const width = Math.max(300, host.clientWidth || 600);
+  const M = { t: 16, r: 12, b: bottom, l: leftPad };
+  const W = width - M.l - M.r, H = height - M.t - M.b;
+  const dom = niceDomain(lo, hi, 4, true);
+  const Y = (v) => M.t + H - ((v - dom.lo) / (dom.hi - dom.lo || 1)) * H;
+  const svg = sv("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": label });
+  for (let v = dom.lo; v <= dom.hi + dom.step / 2; v += dom.step) {
+    svg.appendChild(sv("line", { x1: M.l, x2: M.l + W, y1: Y(v), y2: Y(v), stroke: "var(--grid)", "stroke-width": 1 }));
+    svg.appendChild(sv("text", { x: M.l - 10, y: Y(v) + 4, "text-anchor": "end", class: "axis-text" }, axis(v)));
+  }
+  svg.appendChild(sv("line", { x1: M.l, x2: M.l + W, y1: M.t + H, y2: M.t + H, stroke: "var(--axis)", "stroke-width": 1 }));
+  const tip = el("div", { class: "tooltip an-tip", role: "status", "aria-live": "polite" });
+  host.append(svg, tip);
+  return { svg, tip, width, M, W, H, Y, dom };
+}
+
+// Hover and arrow keys over columns: a highlight band and a tooltip.
+function columnHover(host, f, n, x, band, fill) {
+  const { svg, tip, width, M, H } = f;
+  const hl = sv("rect", { x: 0, y: M.t, width: band, height: H, fill: "var(--line)", opacity: 0, "pointer-events": "none" });
+  svg.insertBefore(hl, svg.firstChild);
+  let cur = -1;
+  const show = (i) => {
+    if (i < 0 || i >= n) return;
+    cur = i;
+    hl.setAttribute("x", x(i) - band / 2);
+    hl.setAttribute("opacity", 1);
+    tip.textContent = "";
+    fill(i, tip);
+    tip.classList.add("show");
+    const scale = host.clientWidth / width;
+    const left = x(i) * scale;
+    const tw = tip.offsetWidth || 180;
+    tip.style.left = `${left + 16 + tw > host.clientWidth ? Math.max(0, left - tw - 16) : left + 16}px`;
+    tip.style.top = `${M.t * scale}px`;
+  };
+  const hide = () => { hl.setAttribute("opacity", 0); tip.classList.remove("show"); };
+  const hit = sv("rect", { x: M.l, y: M.t, width: f.W, height: H, fill: "transparent" });
+  svg.appendChild(hit);
+  const at = (evt) => {
+    const rect = svg.getBoundingClientRect();
+    const mx = ((evt.clientX - rect.left) / rect.width) * width;
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < n; i++) { const d = Math.abs(x(i) - mx); if (d < bd) { bd = d; best = i; } }
+    return best;
+  };
+  hit.addEventListener("pointermove", (e) => show(at(e)));
+  hit.addEventListener("pointerleave", hide);
+  host.tabIndex = 0;
+  host.onkeydown = (e) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); show(Math.max(0, Math.min(n - 1, (cur < 0 ? n - 1 : cur) + (e.key === "ArrowRight" ? 1 : -1)))); }
+    else if (e.key === "Escape") hide();
+  };
+  host.onblur = hide;
+}
+
+const ttRow = (color, name, value, dashed) => el("div", { class: "tt-row" }, el("span", { class: `tt-key${dashed ? " dashed" : ""}`, style: { background: dashed ? "none" : color, borderColor: color } }), el("span", { class: "tt-name" }, name), el("b", {}, value));
+
+function monthAxis(f, months, x) {
+  const every = Math.max(1, Math.ceil(months.length / Math.max(2, Math.floor(f.W / 58))));
+  months.forEach((k, i) => {
+    if (i % every && i !== months.length - 1) return;
+    if (i === months.length - 1 && i % every && (months.length - 1) % every < every / 2) return;
+    f.svg.appendChild(sv("text", { x: x(i), y: f.M.t + f.H + 18, "text-anchor": "middle", class: "axis-text" }, monthShort(k, i)));
+  });
+}
+
+function stackedBars(host, { months, series, height, label, fmt, axis }) {
+  const n = months.length;
+  const totals = months.map((_, j) => sumOf(series, (s) => s.values[j]));
+  const f = chartFrame(host, height, label, 0, Math.max(...totals, 1) * 1.08, axis);
+  const band = f.W / n;
+  const bw = Math.min(46, Math.max(6, band * 0.62));
+  const x = (i) => f.M.l + band * (i + 0.5);
+  for (let j = 0; j < n; j++) {
+    let base = f.Y(0);
+    const top = series.map((s, k) => s.values[j] > 0 ? k : -1).filter((k) => k >= 0).pop();
+    series.forEach((s, k) => {
+      const v = s.values[j];
+      if (!(v > 0)) return;
+      const hh = f.Y(0) - f.Y(v);
+      const y = base - hh;
+      const gap = k === top ? 0 : 2;
+      const shown = Math.max(0, hh - gap);
+      if (shown > 0) {
+        if (k === top) f.svg.appendChild(sv("path", { d: barPath(x(j) - bw / 2, y, bw, hh), fill: s.color }));
+        else f.svg.appendChild(sv("rect", { x: x(j) - bw / 2, y: y + gap, width: bw, height: shown, fill: s.color }));
+      }
+      base = y;
+    });
+  }
+  monthAxis(f, months, x);
+  columnHover(host, f, n, x, band, (i, tip) => {
+    tip.append(el("div", { class: "tt-label" }, monthName(months[i], true)));
+    if (series.length > 1) {
+      for (const s of [...series].reverse()) tip.append(ttRow(s.color, s.name, fmt(s.values[i])));
+      tip.append(el("div", { class: "tt-total" }, el("span", {}, "Total"), el("b", {}, fmt(totals[i]))));
+    } else tip.append(el("div", { class: "tt-value" }, el("span", { class: "tt-key", style: { background: series[0].color } }), fmt(totals[i])));
+  });
+}
+
+function barChart(host, { rows, height, axis, label, tip, marker, dense, unit, color = "var(--series)" }) {
+  const n = rows.length;
+  const f = chartFrame(host, height, label, 0, Math.max(...rows.map((r) => r.value), 1) * 1.1, axis, 54, unit ? 44 : 28);
+  if (unit) f.svg.appendChild(sv("text", { x: f.M.l + f.W, y: height - 4, "text-anchor": "end", class: "axis-text" }, unit));
+  const band = f.W / n;
+  // A histogram's bins touch but for the 2px gap; other bars stand apart.
+  const bw = Math.max(3, dense ? band - 2 : Math.min(40, band * 0.56));
+  const x = (i) => f.M.l + band * (i + 0.5);
+  rows.forEach((r, i) => {
+    const hh = f.Y(0) - f.Y(r.value);
+    if (hh > 0) f.svg.appendChild(sv("path", { d: barPath(x(i) - bw / 2, f.Y(r.value), bw, hh), fill: color }));
+  });
+  const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(f.W / 46))));
+  rows.forEach((r, i) => { if (i % every === 0) f.svg.appendChild(sv("text", { x: x(i), y: f.M.t + f.H + 18, "text-anchor": "middle", class: "axis-text" }, r.label)); });
+  if (marker) {
+    // Place the median inside its bucket, in proportion.
+    const k = Math.max(0, marker.edges.findLastIndex((e) => marker.at >= e));
+    const lo = marker.edges[k], hi = marker.edges[k + 1] ?? lo + 1;
+    const mx = f.M.l + band * (k + Math.min(1, (marker.at - lo) / (hi - lo)));
+    f.svg.appendChild(sv("line", { x1: mx, x2: mx, y1: f.M.t - 2, y2: f.M.t + f.H, stroke: "var(--ink)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.6 }));
+    const right = mx < f.M.l + f.W - 110;
+    f.svg.appendChild(sv("text", { x: mx + (right ? 6 : -6), y: f.M.t + 10, "text-anchor": right ? "start" : "end", class: "onset-text" }, marker.label));
+  }
+  columnHover(host, f, n, x, band, (i, t) => {
+    const lines = tip(rows[i]);
+    t.append(el("div", { class: "tt-value" }, el("span", { class: "tt-key", style: { background: color } }), lines[0]), ...lines.slice(1).map((s) => el("div", { class: "tt-label" }, s)));
+  });
+}
+
+function multiLine(host, { months, series, overall, height, label }) {
+  const n = months.length;
+  const vals = series.flatMap((s) => s.values).concat(overall || []).filter((v) => v != null);
+  const f = chartFrame(host, height, label, 0, Math.min(1, Math.max(...vals, 0.01) * 1.15), (v) => fmtPct(v, 0), 46);
+  const band = f.W / n;
+  const x = (i) => f.M.l + band * (i + 0.5);
+  const path = (values) => {
+    let d = "", pen = false;
+    values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${f.Y(v).toFixed(1)}`;
+      pen = true;
+    });
+    return d;
+  };
+  if (overall) f.svg.appendChild(sv("path", { d: path(overall), fill: "none", stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "5 4", "stroke-linejoin": "round" }));
+  for (const s of series) {
+    f.svg.appendChild(sv("path", { d: path(s.values), fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    if (n <= 14) s.values.forEach((v, i) => { if (v != null) f.svg.appendChild(sv("circle", { cx: x(i), cy: f.Y(v), r: 2.5, fill: s.color })); });
+  }
+  monthAxis(f, months, x);
+  const dots = series.map((s) => { const c = sv("circle", { r: 4.5, fill: s.color, stroke: "var(--surface)", "stroke-width": 2, opacity: 0, "pointer-events": "none" }); f.svg.appendChild(c); return c; });
+  columnHover(host, f, n, x, band, (i, tip) => {
+    series.forEach((s, k) => { const v = s.values[i]; dots[k].setAttribute("opacity", v == null ? 0 : 1); if (v != null) { dots[k].setAttribute("cx", x(i)); dots[k].setAttribute("cy", f.Y(v)); } });
+    tip.append(el("div", { class: "tt-label" }, monthName(months[i], true)));
+    const order = series.map((s, k) => ({ s, v: s.values[i], k })).sort((p, q) => (q.v ?? -1) - (p.v ?? -1));
+    for (const { s, v } of order) tip.append(ttRow(s.color, s.name, v == null ? "—" : fmtPct(v, 1)));
+    if (overall) tip.append(ttRow("var(--ink-2)", "All payers", overall[i] == null ? "—" : fmtPct(overall[i], 1), true));
+  });
+  host.addEventListener("pointerleave", () => dots.forEach((d) => d.setAttribute("opacity", 0)));
+}
+
+function anCausesCard(idx, per, cur) {
+  const a = analytics();
+  const set = new Set(idx);
+  const by = a.categories.map((c) => ({ ...c, lines: 0, amount: 0 }));
+  for (const [p, m, k, n, amt] of a.causes) if (set.has(p) && m >= per.start && m <= per.end) { by[k].lines += n; by[k].amount += amt; }
+  const rows = by.filter((c) => c.lines).sort((x, y) => y.amount - x.amount);
+  const reasons = a.reasons.map((r) => ({ ...r, lines: 0, amount: 0 }));
+  for (const [p, m, k, n, amt] of a.reason_cells) if (set.has(p) && m >= per.start && m <= per.end) { reasons[k].lines += n; reasons[k].amount += amt; }
+  const top = reasons.filter((r) => r.lines).sort((x, y) => y.amount - x.amount).slice(0, 8);
+  const total = sumOf(rows, (r) => r.amount) || 1;
+  const max = Math.max(...rows.map((r) => r.amount), 1);
+  return el(
+    "section",
+    { class: "card an-causes" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Why claims are denied"), el("p", { class: "card-sub" }, rows.length ? `${fmtMoney(cur.denied)} denied on ${plural(cur.denied_lines, "line")}, grouped by the cause of the largest denial on each line` : "No denials in this period")), rows.length ? el("a", { class: "btn ghost sm", href: "#/worklist" }, "Worklist", icon("arrowRight", "i sm")) : null),
+    el("div", { class: "an-causes-body" }, rows.length
+      ? el(
+          "div",
+          { class: "an-bars", role: "table", "aria-label": "Denied amount by cause" },
+          ...rows.map((r) =>
+            el(
+              "div",
+              { class: "an-bar-row", role: "row" },
+              el("span", { class: "an-bar-name", role: "cell" }, el("b", {}, r.label), el("span", { class: "faint" }, r.team)),
+              el("span", { class: "an-bar-cell", role: "cell" }, el("span", { class: "an-bar", "aria-hidden": "true" }, el("i", { style: { width: `${Math.max(1.5, (r.amount / max) * 100)}%` } }))),
+              el("span", { class: "num", role: "cell" }, el("b", {}, fmtMoney(r.amount)), el("span", { class: "faint an-share-n" }, fmtPct(r.amount / total, 0))),
+            ),
+          ),
+        )
+      : el("div", { class: "wl-empty" }, icon("checkCircle"), el("p", {}, "Nothing denied in this period.")),
+    top.length
+      ? el(
+          "div",
+          { class: "an-reasons" },
+          el("h4", {}, "Top reason codes"),
+          ...top.map((r) => el("div", { class: "an-reason" }, el("span", { class: "token" }, r.key), el("span", { class: "an-reason-label", title: r.label }, r.label), el("span", { class: "num" }, plural(r.lines, "line")), el("span", { class: "num strong" }, fmtMoney(r.amount)))),
+        )
+      : null),
+  );
+}
+
+function anPayersCard(per) {
+  const a = analytics();
+  const all = a.payers.map((_, i) => i);
+  const series = anSeriesOf(all);
+  const colorOf = (i) => series.find((s) => s.idx.includes(i))?.color || "var(--neutral)";
+  const totalPaid = anTotals(all, per.start, per.end).paid || 1;
+  const rows = all.map((i) => ({ i, p: a.payers[i], t: anTotals([i], per.start, per.end), b: per.prev ? anTotals([i], per.prev.start, per.prev.end) : null })).filter((r) => r.t.claims || r.t.paid);
+  const pts = (cur, prev, upIsGood) => {
+    if (cur == null || prev == null) return null;
+    const d = cur - prev;
+    if (Math.abs(d) < 0.0005) return null;
+    const better = d > 0 === upIsGood;
+    return el("span", { class: `an-chg ${better ? "better" : "worse"}` }, icon(d > 0 ? "arrowUp" : "arrowDown", "i xs"), `${(Math.abs(d) * 100).toFixed(1)}`);
+  };
+  return el(
+    "section",
+    { class: "card an-payers" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Payers compared"), el("p", { class: "card-sub" }, `The same period for every payer${per.prev ? ", with the change in points from the months before" : ""}. Open a payer for its codes and reasons.`))),
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table an-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Payer"), el("th", { class: "num" }, "Claims"), el("th", { class: "num" }, "Paid"), el("th", {}, "Share of paid"), el("th", { class: "num" }, "Clean"), el("th", { class: "num" }, "Denial rate"), el("th", { class: "num" }, "Days to pay"), el("th", { class: "num" }, "Recovered"))),
+        el(
+          "tbody",
+          {},
+          ...rows.map(({ i, p, t, b }) =>
+            el(
+              "tr",
+              { class: state.an.payer === p.id ? "is-sel" : null },
+              el("td", {}, el("span", { class: "an-payer" }, el("i", { class: "sw", style: { background: colorOf(i) } }), payerById(p.id) ? el("a", { href: `#/payer/${encodeURIComponent(p.id)}` }, p.name) : p.name)),
+              el("td", { class: "num" }, fmtInt(t.claims)),
+              el("td", { class: "num strong" }, fmtMoney(t.paid)),
+              el("td", {}, el("span", { class: "an-share" }, el("span", { class: "up-bar", "aria-hidden": "true" }, el("i", { style: { width: `${Math.max(1, (t.paid / totalPaid) * 100)}%`, background: colorOf(i) } })), el("span", { class: "tnum" }, fmtPct(t.paid / totalPaid, 0)))),
+              el("td", { class: "num" }, t.clean_rate != null ? fmtPct(t.clean_rate, 1) : "—", pts(t.clean_rate, b?.clean_rate, true)),
+              el("td", { class: "num" }, t.denial_rate != null ? fmtPct(t.denial_rate, 1) : "—", pts(t.denial_rate, b?.denial_rate, false)),
+              el("td", { class: "num" }, t.median != null ? fmtInt(Math.round(t.median)) : "—"),
+              el("td", { class: "num" }, t.recovered >= 1 ? fmtMoney(t.recovered) : el("span", { class: "faint" }, "—")),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function anCodesCard(idx, per) {
+  const a = analytics();
+  const set = new Set(idx);
+  const by = a.codes.map((code) => ({ code, lines: 0, units: 0, billed: 0, paid: 0, dl: 0, da: 0 }));
+  const prev = a.codes.map(() => ({ lines: 0, dl: 0 }));
+  for (const [p, m, k, n, u, b, pd, dl, da] of a.code_cells) {
+    if (!set.has(p)) continue;
+    if (m >= per.start && m <= per.end) Object.assign(by[k], { lines: by[k].lines + n, units: by[k].units + u, billed: by[k].billed + b, paid: by[k].paid + pd, dl: by[k].dl + dl, da: by[k].da + da });
+    else if (per.prev && m >= per.prev.start && m <= per.prev.end) { prev[k].lines += n; prev[k].dl += dl; }
+  }
+  const rows = by.map((r, k) => ({ ...r, rate: r.lines ? r.dl / r.lines : null, prevRate: prev[k].lines >= 10 ? prev[k].dl / prev[k].lines : null })).filter((r) => r.lines).sort((x, y) => y.paid - x.paid);
+  const shown = rows.length <= state.an.codesShown + 3 ? rows : rows.slice(0, state.an.codesShown);
+  const chg = (r) => {
+    if (r.rate == null || r.prevRate == null) return null;
+    const d = r.rate - r.prevRate;
+    if (Math.abs(d) < 0.005) return null;
+    return el("span", { class: `an-chg ${d > 0 ? "worse" : "better"}` }, icon(d > 0 ? "arrowUp" : "arrowDown", "i xs"), `${(Math.abs(d) * 100).toFixed(1)}`);
+  };
+  return el(
+    "section",
+    { class: "card an-codes" },
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Procedure codes"), el("p", { class: "card-sub" }, `What each code billed and earned${state.an.payer === "all" ? " across payers" : ` with ${a.payers[idx[0]]?.name}`}, most paid first. Denial rate is by line${per.prev ? ", with the change in points" : ""}.`))),
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table an-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Code"), el("th", { class: "num" }, "Lines"), el("th", { class: "num" }, "Billed"), el("th", { class: "num" }, "Paid"), el("th", { class: "num" }, "Paid per unit"), el("th", { class: "num" }, "Denial rate"), el("th", { class: "num" }, "Denied"))),
+        el(
+          "tbody",
+          {},
+          ...shown.map((r) =>
+            el(
+              "tr",
+              {},
+              el("td", {}, el("span", { class: "an-code" }, el("b", { class: "mono" }, r.code), r.code === "Other" ? null : el("span", { class: "faint" }, procedureLabel(r.code)))),
+              el("td", { class: "num" }, fmtInt(r.lines)),
+              el("td", { class: "num" }, fmtMoney(r.billed)),
+              el("td", { class: "num strong" }, fmtMoney(r.paid)),
+              el("td", { class: "num" }, r.units ? cents(r.paid / r.units) : "—"),
+              el("td", { class: "num" }, r.rate != null ? fmtPct(r.rate, 1) : "—", chg(r)),
+              el("td", { class: "num" }, r.da >= 1 ? fmtMoney(r.da) : el("span", { class: "faint" }, "—")),
+            ),
+          ),
+        ),
+      ),
+    ),
+    rows.length > shown.length ? el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { state.an.codesShown = 999; renderAnalytics(); } }, `Show all ${fmtInt(rows.length)} codes`)) : null,
+  );
+}
+
+function anSentCard(per, idx) {
+  const a = analytics();
+  const s = a.sent;
+  if (!s) return null;
+  const months = a.months.slice(per.start, per.end + 1);
+  const at = new Map(s.months.map((k, j) => [k, j]));
+  const ids = new Set(idx.map((i) => a.payers[i].id));
+  const slots = a.payers.map((p, i) => i).filter((i) => state.an.payer === "all" || ids.has(a.payers[i].id));
+  if (state.an.payer === "all") s.extra_payers.forEach((_, j) => slots.push(a.payers.length + j));
+  const rows = months.map((k) => {
+    const j = at.get(k);
+    let n = 0, billed = 0, dn = 0, ds = 0;
+    if (j != null) for (const p of slots) { const c = s.cells[p]?.[j]; if (c) { n += c[0]; billed += c[1]; dn += c[2]; ds += c[3]; } }
+    return { label: monthShort(k, months.indexOf(k)), month: k, value: n, billed, lag: dn ? ds / dn : null };
+  });
+  const n = sumOf(rows, (r) => r.value);
+  if (!n) return null;
+  const dn = sumOf(rows, (r) => (r.lag != null ? r.value : 0));
+  const avgLag = dn ? sumOf(rows, (r) => (r.lag != null ? r.lag * r.value : 0)) / dn : null;
+  const host = el("div", { class: "chart" });
+  return chartCard({
+      title: "Claims sent by month",
+      sub: `${plural(n, "claim")} · ${fmtMoney(sumOf(rows, (r) => r.billed))} billed${avgLag != null ? ` · sent ${plural(Math.round(avgLag * 10) / 10, "day")} after service, on average` : ""}`,
+      host,
+      draw: () => barChart(host, { rows, height: 260, axis: (v) => fmtInt(v), label: "Claims sent by month", tip: (r) => [plural(r.value, "claim"), monthName(r.month, true), `${fmtMoney(r.billed)} billed`, ...(r.lag != null ? [`${plural(Math.round(r.lag * 10) / 10, "day")} from service, on average`] : [])] }),
+      table: () => ({ head: ["Month", "Claims", "Billed", "Days from service"], rows: rows.map((r) => [monthName(r.month, true), fmtInt(r.value), fmtMoney(r.billed), r.lag != null ? (Math.round(r.lag * 10) / 10).toFixed(1) : "—"]), num: [1, 2, 3] }),
+  });
+}
+
 /* =============================================================== palette */
 
 function openPalette() {
@@ -4566,8 +5915,10 @@ function openPalette() {
     { group: "Go to", icon: "activity", title: "Overview", sub: "Drifts, timeline and impact", run: () => go("#/") },
     { group: "Go to", icon: "table", title: "Worklist", sub: "Denied claims to work", run: () => go("#/worklist") },
     { group: "Go to", icon: "dollar", title: "Underpayments", sub: "Paid less than the contract or the payer’s usual rate", run: () => go("#/underpaid") },
+    { group: "Go to", icon: "file", title: "Claims sent", sub: "Claims never answered, lost batches, lines left off", run: () => go("#/claims") },
     { group: "Go to", icon: "flask", title: "Rules", sub: "Why each payer denies, and the fix", run: () => go("#/rules") },
     { group: "Go to", icon: "shield", title: "Check claims", sub: "Catch denials before you send", run: () => go("#/check") },
+    { group: "Go to", icon: "activity", title: "Analytics", sub: "Payments, denial rates and days to pay by month", run: () => go("#/analytics") },
     { group: "Go to", icon: "grid", title: "Payers", sub: "Learned fingerprints", run: () => go("#/payers") },
     { group: "Go to", icon: "database", title: "Data & method", sub: "Files and how detection works", run: () => go("#/data") },
     { group: "Actions", icon: document.documentElement.dataset.theme === "light" ? "moon" : "sun", title: "Toggle theme", sub: "Switch between light and dark", run: toggleTheme },
@@ -4576,6 +5927,7 @@ function openPalette() {
     ...drifts().map((d) => ({ group: "Drifts", icon: (SEV[d.severity] || SEV.low).icon, title: d.headline, sub: `${d.kind_label} · ${impactText(d)}`, run: () => go(`#/drift/${encodeURIComponent(d.id)}`), hay: `${d.headline} ${d.code} ${d.carc} ${d.kind_label} ${d.code_label}` })),
     ...state.report.payers.map((p) => ({ group: "Payers", icon: "building", title: p.name, sub: `${p.state} · ${fmtInt(p.lines)} lines · ${p.cadence}`, run: () => go(`#/payer/${encodeURIComponent(p.id)}`), hay: `${p.name} ${p.id}` })),
     ...pages.map((x) => ({ ...x, hay: `${x.title} ${x.sub}` })),
+    ...(matching()?.patterns || []).map((x) => ({ group: "Claims sent", icon: (MS_KIND[x.kind] || MS_KIND.no_response).icon, title: x.title, sub: `${fmtMoney(x.amount)} · ${plural(x.claims, "claim")}`, run: () => go(msUrl(x)), hay: `${x.title} ${x.payer} claims sent unanswered ${x.kind}` })),
     ...upPatterns().map((x) => ({ group: "Underpayments", icon: "dollar", title: x.title, sub: `${fmtMoney(x.owed)} on ${plural(x.claims, "claim")}${x.active ? " · still happening" : ""}`, run: () => go(upUrl(x)), hay: `${x.title} ${x.payer} ${x.codes.join(" ")} underpaid underpayment` })),
     ...ruleList().map((x) => ({ group: "Rules", claim: true, icon: "flask", title: x.headline, sub: `${fmtPct(x.rate, 0)} denied · ${fmtMoney(x.monthly)}/mo · ${x.action}`, run: () => go(ruleUrl(x)), hay: `${x.headline} ${x.carc} ${x.conditions.map((c) => c.label).join(" ")} rule` })),
     ...(state.report.worklist ? worklistRows() : []).map((w) => ({ group: "Denied claims", claim: true, icon: "file", title: `${w.it.claim} · ${w.payer}`, sub: `${w.it.reason} ${codesText(w.it)} · ${fmtMoney(w.it.denied, { cents: true })} · ${w.outcome ? WL_OUTCOME[w.outcome.kind].label : (WL_STATUS[w.status] || WL_STATUS.open).label}`, run: () => go(`#/worklist/${encodeURIComponent(w.it.key)}`), hay: `${w.it.claim} ${w.it.icn || ""}` })),
@@ -4649,6 +6001,8 @@ function render(opts = {}) {
   rulesRefs = null;
   checkRefs = null;
   upRefs = null;
+  msRefs = null;
+  anRefs = null;
   if (route.name !== "worklist" || !route.key) closeDrawer();
   app.textContent = "";
   app.appendChild(topbar(route));
@@ -4657,13 +6011,15 @@ function render(opts = {}) {
   else if (route.name === "rules") page = rulesPage(route);
   else if (route.name === "check") page = checkPage();
   else if (route.name === "underpaid") page = underpaidPage(route);
+  else if (route.name === "claims") page = claimsPage(route);
+  else if (route.name === "analytics") page = analyticsPage();
   else if (route.name === "payers") page = payersPage();
   else if (route.name === "payer") page = payerPage(route.id);
   else if (route.name === "data") page = dataPage();
   else page = overview(route);
   app.appendChild(page);
   app.appendChild(footer());
-  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", check: "Check claims", underpaid: "Underpayments", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
+  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", check: "Check claims", underpaid: "Underpayments", claims: "Claims sent", analytics: "Analytics", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
   document.title = `${titles[route.name] || "Overview"} · Payer Drift`;
   requestAnimationFrame(fitNav);
   if (opts.keepScroll) window.scrollTo(0, y);
@@ -4684,6 +6040,10 @@ window.addEventListener("hashchange", () => {
   }
   if (route.name === "underpaid" && route.id && upRefs && document.body.contains(upRefs.page)) {
     focusPattern(route.id);
+    return;
+  }
+  if (route.name === "claims" && route.id && msRefs?.listHost && document.body.contains(msRefs.page)) {
+    focusMsPattern(route.id);
     return;
   }
   if (route.name === "overview" && route.drift && overviewRefs && document.body.contains(overviewRefs.feed)) {
@@ -4719,7 +6079,7 @@ window.addEventListener("keydown", (e) => {
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "j" || e.key === "k")) { e.preventDefault(); stepDenial(e.key === "j" ? 1 : -1); return; }
   }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop, .modal-backdrop")) return;
-  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search || checkRefs?.search || upRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search || checkRefs?.search || upRefs?.search || msRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
   else if ((e.key === "j" || e.key === "k") && wlRefs && document.body.contains(wlRefs.page)) {
     const rows = [...wlRefs.tableHost.querySelectorAll("tbody tr")];
     const i = rows.indexOf(document.activeElement);
@@ -4744,6 +6104,7 @@ state.reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").match
     render();
     probeEngine();
   } catch (err) {
+    console.error(err);
     app.textContent = "";
     app.appendChild(el("main", { class: "page" }, el("div", { class: "card empty-state" }, el("h2", {}, "Could not load the report"), el("p", {}, String(err.message || err)))));
   }

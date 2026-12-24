@@ -367,6 +367,7 @@ fn underpayments_find_the_planted_patterns_on_every_seed() {
             seen,
             vec![
                 ("AURHP".to_string(), "rate"),
+                ("CBLT2".to_string(), "recoded"),
                 ("MRDN1".to_string(), "old_rate"),
                 ("SMMT7".to_string(), "units"),
             ],
@@ -391,6 +392,31 @@ fn underpayments_find_the_planted_patterns_on_every_seed() {
             "the contract covers every other payer's codes"
         );
         let pat = |c: &str| u.patterns.iter().find(|p| p.cause == c).unwrap();
+
+        // Cobalt's downcodes, from the 835 alone: every line it reported as
+        // paid under another code, compared with the code billed, and the
+        // same amount claim matching finds.
+        let r = pat("recoded");
+        assert_eq!(r.codes, vec!["99214".to_string()]);
+        assert_eq!(
+            r.since
+                .map(|d| d >= planted::cobalt_downcode() - chrono::Duration::days(60)),
+            Some(true)
+        );
+        let reported = ds.lines.iter().filter(|l| l.billed_code.is_some()).count();
+        assert_eq!(r.lines, reported, "seed {seed}");
+        let rep = payer_drift::report::build(&ds, &Config::default());
+        let mp = rep
+            .matching
+            .patterns
+            .iter()
+            .find(|p| p.kind == "recoded")
+            .unwrap();
+        // Matching sees only claims sent, not ones sent on paper.
+        assert!(mp.lines <= r.lines);
+        if mp.lines == r.lines {
+            assert!((mp.amount - r.owed).abs() < 0.01, "seed {seed}");
+        }
 
         // Meridian: the renewal's codes, every line from the renewal on.
         let m = pat("old_rate");
@@ -461,12 +487,13 @@ fn underpayments_find_the_planted_patterns_on_every_seed() {
         assert_eq!(lines.len(), s.lines);
         assert!(lines.iter().all(|l| l.units_paid == Some(l.units - 1.0)));
 
-        // Nothing else: Tidewater, Northwind and Cobalt pay as agreed.
-        assert_eq!(u.summary.lines, m.lines + a.lines + s.lines);
+        // Nothing else: Tidewater and Northwind pay as agreed, and Cobalt
+        // only recodes.
+        assert_eq!(u.summary.lines, m.lines + a.lines + s.lines + r.lines);
         assert!(
             u.claims
                 .iter()
-                .all(|c| ["MRDN1", "AURHP", "SMMT7"].contains(&c.payer_id.as_str()))
+                .all(|c| ["MRDN1", "AURHP", "SMMT7", "CBLT2"].contains(&c.payer_id.as_str()))
         );
         let owed: f64 = u.claims.iter().map(|c| c.owed).sum();
         assert!((owed - u.summary.owed).abs() < 0.05);
@@ -487,7 +514,14 @@ fn without_a_contract_underpayments_use_each_payers_usual_rate() {
         .collect();
     seen.sort();
     // Meridian's unloaded renewal can't be seen without the contract.
-    assert_eq!(seen, vec![("AURHP", "fee_cut"), ("SMMT7", "units")]);
+    assert_eq!(
+        seen,
+        vec![
+            ("AURHP", "fee_cut"),
+            ("CBLT2", "recoded"),
+            ("SMMT7", "units")
+        ]
+    );
     let a = u.patterns.iter().find(|p| p.cause == "fee_cut").unwrap();
     assert_eq!(a.expected_rate, Some(163.75), "the rate before the cut");
     assert_eq!(a.since, Some(planted::aurora_fee_cut()));
@@ -522,4 +556,222 @@ fn fee_schedules_are_recognized_and_kept_apart_from_claims() {
     let mut ds = payer_drift::model::Dataset::new("t");
     payer_drift::ingest::add_text(&mut ds, "t.csv", payer_drift::contract::TEMPLATE);
     assert_eq!(ds.contract.len(), 5);
+}
+
+#[test]
+fn claims_sent_are_matched_and_every_planted_problem_found_on_every_seed() {
+    use std::collections::HashSet;
+    for seed in [835, 1, 2] {
+        let ds = demo_dataset(seed);
+        let rep = payer_drift::report::build(&ds, &Config::default());
+        let m = &rep.matching;
+        assert!(m.ready, "seed {seed}");
+        let as_of = m.as_of.unwrap();
+        let kinds: HashSet<(&str, &str)> = m
+            .patterns
+            .iter()
+            .map(|p| (p.kind, p.payer_id.as_str()))
+            .collect();
+
+        // The lost batch: every Aurora claim sent that day, and nothing else.
+        let (lost_payer, lost_day) = planted::lost_batch();
+        let batch: Vec<_> = m
+            .patterns
+            .iter()
+            .filter(|p| p.kind == "lost_batch")
+            .collect();
+        assert_eq!(batch.len(), 1, "seed {seed}: {kinds:?}");
+        let b = batch[0];
+        assert_eq!(b.payer_id, lost_payer);
+        assert_eq!(b.since, Some(lost_day));
+        let sent_that_day = ds
+            .sent
+            .iter()
+            .filter(|s| s.claim.payer_id == lost_payer && s.claim.submitted == Some(lost_day))
+            .count();
+        assert!(sent_that_day >= 3, "seed {seed}: {sent_that_day}");
+        assert_eq!(b.claims, sent_that_day, "seed {seed}");
+
+        // Overdue claims are exactly the planted lost claims old enough to be
+        // overdue.
+        let after: std::collections::HashMap<&str, i64> = m
+            .payers
+            .iter()
+            .map(|p| (p.payer_id.as_str(), p.overdue_after))
+            .collect();
+        let lost: HashSet<&str> = ds
+            .sent
+            .iter()
+            .filter(|s| {
+                let c = &s.claim;
+                !c.is_replacement()
+                    && planted::lost(&c.payer_id, &c.id, c.submitted.unwrap())
+                    && (as_of - c.submitted.unwrap()).num_days() > after[c.payer_id.as_str()]
+            })
+            .map(|s| s.claim.id.as_str())
+            .collect();
+        let overdue: HashSet<&str> = m
+            .claims
+            .iter()
+            .filter(|c| c.status == "overdue")
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(overdue, lost, "seed {seed}");
+        assert_eq!(m.totals.overdue, lost.len());
+        assert!(
+            m.patterns
+                .iter()
+                .filter(|p| matches!(p.kind, "lost_batch" | "no_response"))
+                .map(|p| p.claims)
+                .sum::<usize>()
+                == lost.len()
+        );
+
+        // Lines left off: only Tidewater's, each the last line of a claim
+        // answered since the change.
+        let missing: Vec<_> = m
+            .claims
+            .iter()
+            .filter(|c| c.issues.contains(&"missing_lines"))
+            .collect();
+        assert!(missing.len() >= 20, "seed {seed}: {}", missing.len());
+        for c in &missing {
+            assert_eq!(c.payer_id, "TDWMC", "seed {seed}: {}", c.id);
+            let n = c.lines.len();
+            let gone: Vec<usize> = (0..n).filter(|&k| c.lines[k].status == "missing").collect();
+            assert_eq!(gone, vec![n - 1], "seed {seed}: {}", c.id);
+            let answered = c.answered_on.unwrap();
+            assert!(answered >= planted::tidewater_missing());
+            assert!(planted::missing_line("TDWMC", &c.id, n, n - 1, answered));
+        }
+
+        // Paid under another code: Cobalt's 99214s as 99213, every one the
+        // remittances report, on claims sent.
+        let sent_ids: HashSet<&str> = ds.sent.iter().map(|s| s.claim.id.as_str()).collect();
+        let reported = ds
+            .lines
+            .iter()
+            .filter(|l| {
+                l.billed_code.is_some()
+                    && sent_ids.contains(ds.claims[l.claim as usize].pcn.as_str())
+            })
+            .count();
+        let recoded: Vec<_> = m
+            .claims
+            .iter()
+            .flat_map(|c| c.lines.iter().map(move |l| (c, l)))
+            .filter(|(_, l)| l.paid_as.is_some())
+            .collect();
+        assert!(recoded.len() >= 10, "seed {seed}: {}", recoded.len());
+        assert_eq!(recoded.len(), reported, "seed {seed}");
+        for (c, l) in &recoded {
+            assert_eq!(c.payer_id, "CBLT2");
+            assert_eq!(
+                (l.code.as_str(), l.paid_as.as_deref()),
+                ("99214", Some("99213"))
+            );
+            assert!(l.reported);
+            assert!(l.expected.unwrap() > l.allowed.unwrap());
+        }
+        let rp: Vec<_> = m.patterns.iter().filter(|p| p.kind == "recoded").collect();
+        assert_eq!(rp.len(), 1);
+        assert_eq!(rp[0].lines, recoded.len());
+        assert!(rp[0].amount > 0.0);
+
+        // Northwind's slowdown: claims past its old time but not overdue.
+        let slowdown = rep
+            .drifts
+            .iter()
+            .find(|d| d.payer_id == "NWHLT" && d.kind == "slowdown")
+            .unwrap();
+        let nw = m.payers.iter().find(|p| p.payer_id == "NWHLT").unwrap();
+        let slowed = nw
+            .slowed
+            .as_ref()
+            .expect("Northwind's slowdown is allowed for");
+        assert_eq!(slowed.drift, slowdown.id);
+        assert!(slowed.before_after < nw.overdue_after);
+        for p in m.patterns.iter().filter(|p| p.kind == "slow") {
+            assert_eq!(p.payer_id, "NWHLT");
+            assert_eq!(p.drift.as_deref(), Some(slowdown.id.as_str()));
+        }
+
+        // Nothing else.
+        for p in &m.patterns {
+            match p.kind {
+                "lost_batch" | "no_response" | "slow" => {}
+                "missing_lines" => assert_eq!(p.payer_id, "TDWMC"),
+                "recoded" => assert_eq!(p.payer_id, "CBLT2"),
+                k => panic!("seed {seed}: unexpected {k}: {}", p.title),
+            }
+        }
+
+        // Paid claims with no claim on file are the ones sent on paper.
+        assert!(m.unmatched.claims >= 10, "seed {seed}");
+        assert!(m.unmatched.rows.iter().all(|r| planted::on_paper(&r.id)));
+
+        // Every claim sent is answered, waiting or overdue.
+        let t = &m.totals;
+        assert_eq!(t.answered + t.waiting + t.overdue, t.sent, "seed {seed}");
+        assert_eq!(t.paid + t.denied + t.partial, t.answered);
+        assert_eq!(
+            m.aging.iter().map(|a| a.claims).sum::<usize>(),
+            t.waiting + t.overdue
+        );
+    }
+}
+
+#[test]
+fn analytics_add_up_to_the_remittances() {
+    let ds = demo_dataset(835);
+    let rep = payer_drift::report::build(&ds, &Config::default());
+    let a = &rep.analytics;
+    assert!(a.ready);
+    assert_eq!(a.payers.len(), ds.payers.len());
+    let f = |name: &str| a.fields.iter().position(|x| *x == name).unwrap();
+    let sum = |name: &str| -> f64 {
+        a.cells
+            .iter()
+            .flat_map(|p| p.iter().map(|m| m[f(name)]))
+            .sum()
+    };
+    let paid: f64 = ds.claims.iter().map(|c| c.paid).sum();
+    assert!((sum("paid") - paid).abs() < 1.0);
+    let readj = ds.readjudicated().iter().filter(|&&r| r).count();
+    assert_eq!(sum("claims") as usize + readj, ds.claims.len());
+    assert_eq!(sum("clean") + sum("denied_claims"), sum("claims"));
+    assert_eq!(
+        sum("days_n"),
+        sum("claims"),
+        "every demo claim has a date of service"
+    );
+    // Breakdowns add up to the totals.
+    let denied_lines: f64 = a.causes.iter().map(|c| c[3]).sum();
+    assert_eq!(denied_lines, sum("denied_lines"));
+    let by_reason: f64 = a.reason_cells.iter().map(|c| c[4]).sum();
+    assert!((by_reason - sum("denied")).abs() < 1.0);
+    let code_lines: f64 = a.code_cells.iter().map(|c| c[3]).sum();
+    assert_eq!(code_lines, sum("lines"));
+    let in_buckets: u32 = a.days.iter().flatten().flatten().sum();
+    assert_eq!(in_buckets as f64, sum("days_n"));
+    // Payers by paid, most first; the planted auth denials show as such.
+    let by_payer: Vec<f64> = a
+        .cells
+        .iter()
+        .map(|p| p.iter().map(|m| m[f("paid")]).sum())
+        .collect();
+    assert!(by_payer.windows(2).all(|w| w[0] >= w[1]));
+    let auth = a.categories.iter().position(|c| c.id == "auth").unwrap();
+    let cobalt = a.payers.iter().position(|p| p.id == "CBLT2").unwrap();
+    assert!(
+        a.causes
+            .iter()
+            .any(|c| c[0] as usize == cobalt && c[2] as usize == auth && c[3] >= 5.0)
+    );
+    // Claims sent, by month sent, all with known payers.
+    let sent = a.sent.as_ref().unwrap();
+    assert!(sent.extra_payers.is_empty());
+    let n: f64 = sent.cells.iter().flatten().map(|c| c[0]).sum();
+    let voids = ds.sent.iter().filter(|s| s.claim.frequency == "8").count();
+    assert_eq!(n as usize, ds.sent.len() - voids);
 }

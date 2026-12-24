@@ -712,6 +712,7 @@ pub fn parse(text: &str) -> Result<ParseOutcome, String> {
             charge: billed,
             paid,
             units,
+            billed_code: None,
             service_date: dos,
             allowed: parse_money(&get(&row, Col::Allowed)),
             adjustments,

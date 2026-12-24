@@ -68,3 +68,8 @@ jobs:
           node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv --expect-drifts 6 --expect-underpaid 3
       - name: Engine checks the demo's sample claims
         run: node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm --demo-claims examples/claims-sample.837
+      - name: Engine matches the demo's claims sent with its remittances
+        run: |
+          ./target/release/payer-drift demo --sent --out demo-claims-sent.837
+          patterns=$(./target/release/payer-drift match --demo --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).patterns.length))')
+          node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv demo-claims-sent.837 --expect-drifts 6 --expect-underpaid 3 --expect-matching "$patterns"

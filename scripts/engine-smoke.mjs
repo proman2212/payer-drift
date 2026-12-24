@@ -1,7 +1,7 @@
 // Smoke test for the browser engine: load the WebAssembly module the way the
 // dashboard does, feed it files, and check the report it builds.
 //
-//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N] [--expect-underpaid N]
+//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N] [--expect-underpaid N] [--expect-matching N]
 //   node scripts/engine-smoke.mjs ENGINE.wasm --demo-claims CLAIMS.837
 //
 // With --demo-claims the engine loads the synthetic demo practice itself and
@@ -15,6 +15,8 @@ const expectAt = args.indexOf("--expect-drifts");
 const expected = expectAt >= 0 ? Number(args.splice(expectAt, 2)[1]) : null;
 const underAt = args.indexOf("--expect-underpaid");
 const expectedUnder = underAt >= 0 ? Number(args.splice(underAt, 2)[1]) : null;
+const matchAt = args.indexOf("--expect-matching");
+const expectedMatch = matchAt >= 0 ? Number(args.splice(matchAt, 2)[1]) : null;
 const claimsAt = args.indexOf("--demo-claims");
 const demoClaims = claimsAt >= 0 ? args.splice(claimsAt, 2)[1] : null;
 const [wasmPath, ...files] = args;
@@ -56,7 +58,7 @@ if (demoClaims) {
   process.exit(0);
 }
 
-const kinds = { 0: "unreadable", 1: "835", 2: "csv", 3: "fee schedule" };
+const kinds = { 0: "unreadable", 1: "835", 2: "csv", 3: "fee schedule", 4: "claims sent" };
 const t0 = performance.now();
 for (const f of files) {
   const name = enc.encode(basename(f));
@@ -80,3 +82,14 @@ const u = report.underpaid;
 console.log(`underpaid: $${Math.round(u.summary.owed)} on ${u.summary.claims} claims, compared with ${u.basis === "usual" ? "usual rates" : `${u.coverage.rates} contract rates`}`);
 for (const p of u.patterns) console.log(`  ${p.cause.padEnd(8)} ${p.title}`);
 if (expectedUnder !== null && u.patterns.length !== expectedUnder) throw new Error(`expected ${expectedUnder} underpayment patterns, got ${u.patterns.length}`);
+const m = report.matching;
+if (m.ready) {
+  const t = m.totals;
+  console.log(`claims sent: ${t.sent} matched, ${t.answered} answered, ${t.waiting} waiting, ${t.overdue} overdue`);
+  for (const p of m.patterns) console.log(`  ${p.kind.padEnd(13)} ${p.title}`);
+}
+if (expectedMatch !== null && (!m.ready || m.patterns.length !== expectedMatch)) throw new Error(`expected ${expectedMatch} claim matching patterns, got ${m.ready ? m.patterns.length : "no claims sent"}`);
+const a = report.analytics;
+if (!a.ready || !a.months.length) throw new Error("no analytics");
+const paid = a.cells.flat().reduce((s, m) => s + m[a.fields.indexOf("paid")], 0);
+if (Math.abs(paid - report.meta.total_paid) > 1) throw new Error(`analytics paid ${paid} != ${report.meta.total_paid}`);

@@ -1,6 +1,7 @@
 //! Payer Drift learns each payer's normal remittance behavior from 835 files
 //! and flags the moment it changes.
 
+pub mod analytics;
 pub mod assets;
 pub mod check;
 pub mod claims;
@@ -10,6 +11,7 @@ pub mod csv;
 pub mod detect;
 pub mod era;
 pub mod ingest;
+pub mod matching;
 pub mod model;
 pub mod report;
 pub mod rules;

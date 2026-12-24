@@ -1,9 +1,9 @@
 //! Deterministic synthetic 835 generator for demos and tests.
 //!
 //! It simulates a fictional orthopedics and physical-therapy group paid by six
-//! fictional payers over about 20 months, writes genuine X12 835 text, and
-//! plants six known behavior changes on top of realistic noise. Every payer
-//! name, identifier and patient here is invented.
+//! fictional payers over about 20 months, writes genuine X12 835 text (and the
+//! 837s the practice sent), and plants known behavior changes on top of
+//! realistic noise. Every payer name, identifier and patient here is invented.
 
 use crate::era::parse_835;
 use crate::model::{Dataset, Line};
@@ -94,6 +94,95 @@ pub mod planted {
             && super::is_therapy(code)
             && units >= 2.0
             && super::mix(pcn, line as u64).is_multiple_of(SUMMIT_SHORT_EVERY)
+    }
+    /// Aurora Health Partners never answers the claims the practice sent it
+    /// on this day, and answers every batch after it.
+    pub fn lost_batch() -> (&'static str, NaiveDate) {
+        ("AURHP", d(2026, 10, 13))
+    }
+    /// Besides that batch, about one claim in this many is never answered.
+    pub const LOST_EVERY: u64 = 900;
+    /// Whether a payer never answers this claim.
+    pub fn lost(payer: &str, pcn: &str, sent: NaiveDate) -> bool {
+        (payer, sent) == lost_batch() || super::mix(pcn, 0x1057).is_multiple_of(LOST_EVERY)
+    }
+    /// From this remittance date, Tidewater leaves the last line off some
+    /// claims of two or more lines: no decision on it at all.
+    pub fn tidewater_missing() -> NaiveDate {
+        d(2026, 8, 3)
+    }
+    /// One in this many of those claims.
+    pub const TIDEWATER_MISSING_EVERY: u64 = 8;
+    pub fn missing_line(
+        payer: &str,
+        pcn: &str,
+        lines: usize,
+        line: usize,
+        remit: NaiveDate,
+    ) -> bool {
+        payer == "TDWMC"
+            && remit >= tidewater_missing()
+            && lines >= 2
+            && line == lines - 1
+            && super::mix(pcn, 0x0FF).is_multiple_of(TIDEWATER_MISSING_EVERY)
+    }
+    /// From this remittance date, Cobalt pays some 99214 visits as 99213,
+    /// saying so on the remittance (SVC06).
+    pub fn cobalt_downcode() -> NaiveDate {
+        d(2026, 8, 3)
+    }
+    /// One in this many of Cobalt's paid 99214 lines.
+    pub const COBALT_DOWNCODE_EVERY: u64 = 3;
+    pub fn downcoded(payer: &str, code: &str, pcn: &str, line: usize, remit: NaiveDate) -> bool {
+        payer == "CBLT2"
+            && code == "99214"
+            && remit >= cobalt_downcode()
+            && super::mix(pcn, 0xD0C0 + line as u64).is_multiple_of(COBALT_DOWNCODE_EVERY)
+    }
+    /// About one claim in this many was sent on paper: it is paid, but it
+    /// isn't in the 837s.
+    pub const PAPER_EVERY: u64 = 700;
+    pub fn on_paper(pcn: &str) -> bool {
+        super::mix(pcn, 0x9A9E).is_multiple_of(PAPER_EVERY)
+    }
+}
+
+/// The practice's files: its remittances, one per payer and payment, and
+/// every claim it sent, in daily 837 batches in one file.
+pub struct Practice {
+    pub remittances: Vec<SynthFile>,
+    pub sent: SynthFile,
+}
+
+/// The file of claims sent in the demo practice.
+pub const DEMO_SENT_FILE: &str = "northstar-claims-sent.837";
+
+/// A claim as the practice sent it.
+struct SentDraft {
+    payer: usize,
+    pcn: String,
+    freq: &'static str,
+    original_ref: String,
+    sent: NaiveDate,
+    dos: NaiveDate,
+    lines: Vec<(&'static str, Vec<&'static str>, f64)>,
+}
+
+impl SentDraft {
+    fn of(payer: usize, d: &ClaimDraft, sent: NaiveDate) -> SentDraft {
+        SentDraft {
+            payer,
+            pcn: d.pcn.clone(),
+            freq: "1",
+            original_ref: String::new(),
+            sent,
+            dos: d.dos,
+            lines: d
+                .lines
+                .iter()
+                .map(|l| (l.code, l.mods.clone(), l.units))
+                .collect(),
+        }
     }
 }
 
@@ -382,6 +471,10 @@ struct Adjudicated {
 }
 
 pub fn generate(seed: u64) -> Vec<SynthFile> {
+    practice(seed).remittances
+}
+
+pub fn practice(seed: u64) -> Practice {
     let mut r = Rand(ChaCha8Rng::seed_from_u64(seed));
     // Steady payer rules and the billing slips they catch draw from their own
     // stream, so the main stream (and every planted change) is untouched.
@@ -394,6 +487,7 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
 
     // remit date → payer index → claims
     let mut book: BTreeMap<(usize, NaiveDate), Vec<Adjudicated>> = BTreeMap::new();
+    let mut sent: Vec<SentDraft> = Vec::new();
     let mut seq = 0usize;
     let mut day = start;
     while day <= last_dos {
@@ -431,21 +525,37 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
                 lines,
             };
             // Payment timing.
-            let lag = (p.lag * (0.28 * r.normal()).exp()).max(6.0).round() as i64;
+            // Prompt-pay rules: never much past 1.75 times the usual lag.
+            let lag = (p.lag * (0.28 * r.normal()).exp())
+                .clamp(6.0, p.lag * 1.75)
+                .round() as i64;
             let mut remit = next_remit(p, day + Duration::days(lag));
             if p.id == "NWHLT" && remit >= planted::northwind_slowdown() {
                 remit = next_remit(p, remit + Duration::days(r.range(10, 26)));
             }
+            // Sent the day before the payer received it.
+            let sent_on = draft.received - Duration::days(1);
             if remit > last_remit {
+                // Not answered yet.
+                sent.push(SentDraft::of(pi, &draft, sent_on));
                 continue;
             }
+            // Adjudicated even when it is never answered, so the random
+            // stream (and every other claim) stays the same.
             let adj = adjudicate(&mut r, &mut rr, p, draft, remit);
+            let lost = planted::lost(p.id, &adj.draft.pcn, sent_on);
+            if lost || !planted::on_paper(&adj.draft.pcn) {
+                sent.push(SentDraft::of(pi, &adj.draft, sent_on));
+            }
+            if lost {
+                continue;
+            }
             book.entry((pi, remit)).or_default().push(adj);
         }
         day += Duration::days(1);
     }
 
-    work_denials(seed, &specs, &mut book, last_remit);
+    work_denials(seed, &specs, &mut book, &mut sent, last_remit);
 
     let mut files = Vec::new();
     let mut ctrl = 100_000u32;
@@ -458,7 +568,57 @@ pub fn generate(seed: u64) -> Vec<SynthFile> {
             content,
         });
     }
-    files
+    Practice {
+        remittances: files,
+        sent: SynthFile {
+            name: DEMO_SENT_FILE.into(),
+            content: write_sent(&specs, sent),
+        },
+    }
+}
+
+/// Every claim sent, as one 837P batch per day, in one file.
+fn write_sent(specs: &[PayerSpec], mut sent: Vec<SentDraft>) -> String {
+    sent.sort_by(|a, b| a.sent.cmp(&b.sent).then(a.pcn.cmp(&b.pcn)));
+    let mut out = String::new();
+    let mut i = 0;
+    let mut ctrl = 300_000u32;
+    while i < sent.len() {
+        let day = sent[i].sent;
+        let mut claims = Vec::new();
+        while i < sent.len() && sent[i].sent == day {
+            let c = &sent[i];
+            let p = &specs[c.payer];
+            claims.push(crate::claims::ClaimIn {
+                id: c.pcn.clone(),
+                payer_name: p.name.to_string(),
+                payer_id: p.id.to_string(),
+                frequency: c.freq.to_string(),
+                original_ref: c.original_ref.clone(),
+                lines: c
+                    .lines
+                    .iter()
+                    .map(|(code, mods, units)| crate::claims::LineIn {
+                        code: code.to_string(),
+                        mods: mods.iter().map(|m| m.to_string()).collect(),
+                        units: *units,
+                        billed: (fee(code).0 * units * 100.0).round() / 100.0,
+                        dos: Some(c.dos),
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            i += 1;
+        }
+        ctrl += 1;
+        out.push_str(&crate::claims::to_837(
+            &claims,
+            "NORTHSTAR ORTHOPEDICS AND PT",
+            day,
+            ctrl,
+        ));
+    }
+    out
 }
 
 fn adjudicate(
@@ -496,7 +656,9 @@ fn adjudicate(
     let mut denied = Vec::new();
     let (mut charge_t, mut paid_t, mut pr_t) = (0.0, 0.0, 0.0);
     let mut denied_all = true;
+    let n_lines = draft.lines.len();
     for (ln, line) in draft.lines.iter().enumerate() {
+        let before = (paid_t, pr_t, denied.len(), denied_all);
         let (bill_u, ref_u) = fee(line.code);
         let charge = (bill_u * line.units * 100.0).round() / 100.0;
         let _ = ref_u;
@@ -631,6 +793,20 @@ fn adjudicate(
             }
         } else {
             denied_all = false;
+            // Paid as a lower code: allowed at its rate, with the code billed
+            // reported in SVC06.
+            let downcoded = planted::downcoded(p.id, code, &draft.pcn, ln, remit);
+            let paid_code = if downcoded { "99213" } else { code };
+            let allowed = if downcoded {
+                cents(payer_rate(p, paid_code, draft.dos) * paid_units).min(charge)
+            } else {
+                allowed
+            };
+            let billed_as = if downcoded {
+                format!("*HC:{code}{mods}")
+            } else {
+                String::new()
+            };
             let mut pr = Vec::new();
             let mut remaining = allowed;
             if is_em(code) && p.copay > 0.0 && !copay_used {
@@ -656,7 +832,7 @@ fn adjudicate(
             let co45 = ((charge - allowed) * 100.0).round() / 100.0;
             let _ = write!(
                 s,
-                "SVC*HC:{code}{mods}*{}*{}**{units}~\nDTM*472*{dos}~\n",
+                "SVC*HC:{paid_code}{mods}*{}*{}**{units}{billed_as}~\nDTM*472*{dos}~\n",
                 amt(charge),
                 amt(paid)
             );
@@ -672,6 +848,14 @@ fn adjudicate(
                 let _ = writeln!(s, "CAS*PR*{}~", joined.trim_end_matches('*'));
             }
             let _ = write!(s, "REF*6R*{}~\nAMT*B6*{}~\n", ln + 1, amt(allowed));
+        }
+        if planted::missing_line(p.id, &draft.pcn, n_lines, ln, remit) {
+            // Left off the remittance: its charge stays in the claim's total,
+            // but nothing on it was decided.
+            (paid_t, pr_t) = (before.0, before.1);
+            denied.truncate(before.2);
+            denied_all = before.3;
+            continue;
         }
         svc.push(s);
     }
@@ -694,6 +878,7 @@ fn work_denials(
     seed: u64,
     specs: &[PayerSpec],
     book: &mut BTreeMap<(usize, NaiveDate), Vec<Adjudicated>>,
+    sent: &mut Vec<SentDraft>,
     last_remit: NaiveDate,
 ) {
     let mut r = Rand(ChaCha8Rng::seed_from_u64(seed ^ 0x5EED_0FA9_9EA1));
@@ -718,6 +903,25 @@ fn work_denials(
             let won = r.chance(win);
             let when = next_remit(p, remit + Duration::days(r.range(lo, hi)));
             let received = remit + Duration::days(r.range(3, 10));
+            // The corrected claim: every line, the denied ones corrected. A
+            // claim sent on paper is corrected on paper, and one not sent
+            // yet by the last remittance isn't on file.
+            let fixed_on = received - Duration::days(1);
+            if !planted::on_paper(&c.draft.pcn) && fixed_on <= last_remit {
+                let mut fixed = SentDraft::of(pi, &c.draft, fixed_on);
+                fixed.freq = "7";
+                fixed.original_ref = c.draft.payer_claim_id.clone();
+                let mut used = vec![false; c.denied.len()];
+                for l in fixed.lines.iter_mut() {
+                    if let Some(k) = (0..c.denied.len())
+                        .find(|&k| !used[k] && c.denied[k].code == l.0 && c.denied[k].units == l.2)
+                    {
+                        used[k] = true;
+                        l.1 = corrected(&c.denied[k], won);
+                    }
+                }
+                sent.push(fixed);
+            }
             if when > last_remit {
                 continue;
             }
@@ -726,14 +930,7 @@ fn work_denials(
             let dos = c.draft.dos.format("%Y%m%d");
             for (ln, d) in c.denied.iter().enumerate() {
                 charge_t += d.charge;
-                let mut mods = d.mods.clone();
-                if won && d.denial.1 == "97" && is_em(d.code) && !mods.contains(&"25") {
-                    // Corrected: a separately identifiable visit.
-                    mods.push("25");
-                } else if won && d.denial.1 == "97" && !mods.contains(&"59") {
-                    // Corrected with the distinct-service modifier.
-                    mods.push("59");
-                }
+                let mods = corrected(d, won);
                 let mods = if mods.is_empty() {
                     String::new()
                 } else {
@@ -807,6 +1004,20 @@ fn work_denials(
     for (k, a) in later {
         book.entry(k).or_default().push(a);
     }
+}
+
+/// A denied line's modifiers on the corrected claim: the one that gets it
+/// paid, when it is paid.
+fn corrected(d: &DeniedLine, won: bool) -> Vec<&'static str> {
+    let mut mods = d.mods.clone();
+    if won && d.denial.1 == "97" && is_em(d.code) && !mods.contains(&"25") {
+        // Corrected: a separately identifiable visit.
+        mods.push("25");
+    } else if won && d.denial.1 == "97" && !mods.contains(&"59") {
+        // Corrected with the distinct-service modifier.
+        mods.push("59");
+    }
+    mods
 }
 
 fn write_835(p: &PayerSpec, remit: NaiveDate, ctrl: u32, claims: &[Adjudicated]) -> String {
@@ -883,11 +1094,17 @@ fn write_835(p: &PayerSpec, remit: NaiveDate, ctrl: u32, claims: &[Adjudicated])
 pub fn demo_dataset(seed: u64) -> Dataset {
     let mut ds = Dataset::new("Synthetic demo: Northstar Orthopedics & PT (fictional)");
     ds.synthetic = true;
-    for f in generate(seed) {
+    let practice = practice(seed);
+    for f in practice.remittances {
         match parse_835(&f.content) {
             Ok(parsed) => ds.add_file(&f.name, f.content.len(), parsed),
             Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
         }
+    }
+    let f = practice.sent;
+    match crate::claims::parse_837(&f.content) {
+        Ok(batch) => ds.add_sent(&f.name, f.content.len(), batch),
+        Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
     }
     let text = demo_contract_csv();
     match crate::contract::parse(DEMO_CONTRACT_FILE, &text) {
@@ -991,6 +1208,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
             frequency: "1".into(),
             original_ref: String::new(),
             lines,
+            ..Default::default()
         }
     };
     let mut out = vec![
@@ -1163,6 +1381,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
                     }
                 })
                 .collect(),
+            ..Default::default()
         }
     };
     // Resent although Summit Shield already paid it.

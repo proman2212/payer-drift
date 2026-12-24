@@ -135,7 +135,11 @@ pub struct ClaimRow {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct LineRow {
+    /// The code billed: for a recoded line, the one the payer replaced.
     pub code: String,
+    /// The code the payer paid instead, when the remittance says (SVC06).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_as: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub mods: String,
     pub units: f64,
@@ -203,6 +207,11 @@ impl LineRow {
             ("reduction", _) => format!(
                 "Allowed {} after a multiple-procedure reduction",
                 money(self.allowed)
+            ),
+            ("recoded", _) => format!(
+                "Paid as {}: allowed {} per unit",
+                self.paid_as.as_deref().unwrap_or("another code"),
+                money(per)
             ),
             _ => format!("Allowed {} per unit", money(per)),
         };
@@ -458,7 +467,9 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
             continue;
         }
         let dos = l.dos.unwrap_or(l.remit);
-        let code = ds.codes.name(l.code);
+        // A line paid under another code is compared with the code billed.
+        let billed_code = l.billed_code.unwrap_or(l.code);
+        let code = ds.codes.name(billed_code);
         let mods = line_mods(l);
         let p = l.payer as usize;
         let exp = match index.find(p, code, &mods, dos) {
@@ -481,12 +492,12 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
                     "no_contract"
                 };
                 let u = (!pricing)
-                    .then(|| usual.get(&(l.payer, l.code)).and_then(|u| u.at(dos)))
+                    .then(|| usual.get(&(l.payer, billed_code)).and_then(|u| u.at(dos)))
                     .flatten();
                 match u {
                     Some((rate, cut)) => {
                         if reason != "no_contract" || !index.is_empty() {
-                            let g = gaps.entry((l.payer, l.code, reason)).or_default();
+                            let g = gaps.entry((l.payer, billed_code, reason)).or_default();
                             g.0 += 1;
                             g.1 += l.allowed;
                             g.2 += 1;
@@ -501,7 +512,7 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
                         })
                     }
                     None => {
-                        let g = gaps.entry((l.payer, l.code, reason)).or_default();
+                        let g = gaps.entry((l.payer, billed_code, reason)).or_default();
                         g.0 += 1;
                         g.1 += l.allowed;
                         None
@@ -552,7 +563,9 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
         let old = exp.previous.filter(|(r, _)| {
             *r < exp.rate && tol(((r * l.units).min(l.charge) * 100.0).round() / 100.0)
         });
-        let cause = if reduced {
+        let cause = if l.billed_code.is_some() {
+            "recoded"
+        } else if reduced {
             "reduction"
         } else if units_paid.is_some() {
             "units"
@@ -579,6 +592,8 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
         Payer(u16, &'static str, Option<NaiveDate>),
         Rate(u16, u32, i64),
         Cut(u16, u32, String),
+        /// Billed code, code paid.
+        Recode(u16, u32, u32),
     }
     let mut groups: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
     for (si, s) in shorts.iter().enumerate() {
@@ -587,6 +602,7 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
             "old_rate" => Key::Payer(l.payer, "old_rate", s.exp.from),
             "units" => Key::Payer(l.payer, "units", None),
             "reduction" => Key::Payer(l.payer, "reduction", None),
+            "recoded" => Key::Recode(l.payer, l.billed_code.unwrap_or(l.code), l.code),
             "fee_cut" => Key::Cut(
                 l.payer,
                 l.code,
@@ -627,7 +643,7 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
         for &si in &members {
             let s = &shorts[si];
             let l = &ds.lines[s.line];
-            let c = ds.codes.name(l.code).to_string();
+            let c = ds.codes.name(l.billed_code.unwrap_or(l.code)).to_string();
             if !codes.contains(&c) {
                 codes.push(c);
             }
@@ -759,6 +775,24 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
                     drift,
                 )
             }
+            Key::Recode(_, from, to) => {
+                let (from, to) = (ds.codes.name(*from), ds.codes.name(*to));
+                (
+                    "recoded",
+                    format!("{who} paid {from} as {to} on {}", plural(n, "line", "lines")),
+                    format!(
+                        "The remittances say {who} decided {from} as {to} (SVC06) and allowed {to}'s rate: {} below {against} for {from}.",
+                        fmt_money(owed)
+                    ),
+                    format!(
+                        "Check that the notes support {from}. If they do, appeal with them; if {who} recodes every such claim, ask your provider representative which policy it applies and whether your contract allows it."
+                    ),
+                    first_dos,
+                    Some(first.exp.rate),
+                    None,
+                    None,
+                )
+            }
             Key::Cut(_, code, drift_id) => {
                 let code_name = ds.codes.name(*code).to_string();
                 let exp_rate = first.exp.rate;
@@ -803,6 +837,7 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
             match &k {
                 Key::Rate(_, c, cents) => format!("{}@{}", ds.codes.name(*c), cents),
                 Key::Cut(_, c, _) => ds.codes.name(*c).to_string(),
+                Key::Recode(_, a, b) => format!("{}>{}", ds.codes.name(*a), ds.codes.name(*b)),
                 Key::Payer(_, _, d) => d.map(|d| d.to_string()).unwrap_or_default(),
             }
         );
@@ -860,9 +895,10 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Underpaid {
                 .map(|&si| {
                     let s = &shorts[si];
                     let l = &ds.lines[s.line];
-                    let code = ds.codes.name(l.code).to_string();
+                    let code = ds.codes.name(l.billed_code.unwrap_or(l.code)).to_string();
                     LineRow {
                         code,
+                        paid_as: l.billed_code.map(|_| ds.codes.name(l.code).to_string()),
                         mods: l.modifiers.clone(),
                         units: l.units,
                         billed: l.charge,

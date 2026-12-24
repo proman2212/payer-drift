@@ -16,6 +16,7 @@ node scripts/engine-smoke.mjs docs/engine.wasm --demo-claims examples/claims-sam
 mkdir -p target/site-smoke
 ./target/release/payer-drift demo --csv --out target/site-smoke/demo.csv >/dev/null
 ./target/release/payer-drift demo --contract --out target/site-smoke/fees.csv >/dev/null
-node scripts/engine-smoke.mjs docs/engine.wasm target/site-smoke/demo.csv target/site-smoke/fees.csv --expect-drifts 6 --expect-underpaid 3 >/dev/null
+./target/release/payer-drift demo --sent --out target/site-smoke/sent.837 >/dev/null
+node scripts/engine-smoke.mjs docs/engine.wasm target/site-smoke/demo.csv target/site-smoke/fees.csv target/site-smoke/sent.837 --expect-drifts 6 --expect-underpaid 3 --expect-matching "$(./target/release/payer-drift match --demo --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).patterns.length))')" >/dev/null
 
 echo "docs/index.html $(du -h docs/index.html | cut -f1), docs/engine.wasm $(du -h docs/engine.wasm | cut -f1)"

@@ -118,7 +118,7 @@ pub struct RecoveryRate {
 
 /// The denied amount on a line and its denial reasons. A line can be
 /// partly denied (paid, with a denial reason on part of the charge).
-fn denial_of(ds: &Dataset, l: &Line) -> (f64, Vec<(String, f64)>) {
+pub(crate) fn denial_of(ds: &Dataset, l: &Line) -> (f64, Vec<(String, f64)>) {
     let mut reasons = Vec::new();
     for &(k, amt) in &l.adj {
         let key = ds.carcs.name(k);

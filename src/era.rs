@@ -32,6 +32,9 @@ pub struct Service {
     pub charge: f64,
     pub paid: f64,
     pub units: f64,
+    /// SVC06: the code that was billed, when the payer adjudicated the line
+    /// under a different one (a downcode or a bundled replacement).
+    pub billed_code: Option<String>,
     pub service_date: Option<NaiveDate>,
     pub allowed: Option<f64>,
     pub adjustments: Vec<Adjustment>,
@@ -218,9 +221,16 @@ pub fn parse_835(input: &str) -> Result<ParseOutcome> {
                                 "" => 1.0,
                                 u => u.parse().unwrap_or(1.0),
                             };
+                            let code = comps.get(1).copied().unwrap_or("").to_uppercase();
+                            let billed_code = seg
+                                .comps(6)
+                                .get(1)
+                                .map(|c| c.trim().to_uppercase())
+                                .filter(|c| !c.is_empty() && *c != code);
                             claim.services.push(Service {
                                 qualifier: comps.first().copied().unwrap_or("").to_string(),
-                                code: comps.get(1).copied().unwrap_or("").to_uppercase(),
+                                code,
+                                billed_code,
                                 modifiers: comps
                                     .iter()
                                     .skip(2)

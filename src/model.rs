@@ -39,7 +39,8 @@ impl Interner {
 
 #[derive(Debug, Clone)]
 pub struct FileInfo {
-    /// `835`, `csv` (remittance lines) or `contract` (a fee schedule).
+    /// `835`, `csv` (remittance lines), `contract` (a fee schedule) or
+    /// `sent` (claims the practice sent: an 837 or a claims CSV).
     pub kind: &'static str,
     pub name: String,
     pub payer: String,
@@ -48,8 +49,22 @@ pub struct FileInfo {
     pub claims: usize,
     pub lines: usize,
     pub paid: f64,
+    /// For claims sent: the charges on them.
+    pub billed: f64,
     pub bytes: usize,
     pub warnings: Vec<String>,
+}
+
+/// A claim the practice sent, from an 837 or a claims CSV, to match with the
+/// remittances that answer it.
+#[derive(Debug, Clone)]
+pub struct SentClaim {
+    /// Index of the file in `Dataset::files`.
+    pub file: u32,
+    /// The batch within the file: the 837's transaction reference (BHT03),
+    /// or the submission date for a CSV.
+    pub batch: String,
+    pub claim: crate::claims::ClaimIn,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +109,9 @@ pub struct Line {
     pub paid: f64,
     pub allowed: f64,
     pub units: f64,
+    /// The code billed, when the payer adjudicated the line as `code`
+    /// instead (SVC06).
+    pub billed_code: Option<u32>,
     /// Non-routine adjustments as (interned `GROUP-REASON`, amount).
     pub adj: Vec<(u32, f64)>,
     pub remarks: Vec<String>,
@@ -117,6 +135,12 @@ pub struct Dataset {
     pub warnings: Vec<String>,
     /// Contracted rates from fee schedule files.
     pub contract: Vec<crate::contract::Rate>,
+    /// Claims sent, from 837s and claims CSVs.
+    pub sent: Vec<SentClaim>,
+    /// Files read so far, by a hash of their contents: the name each was
+    /// first read under and what it was, so the same file added twice (a
+    /// folder dropped again, a download saved twice) is read once.
+    pub seen: std::collections::HashMap<u64, (String, crate::ingest::Format)>,
 }
 
 /// Title-case an all-caps payer name while keeping short acronyms (HMO, PPO).
@@ -174,6 +198,7 @@ impl Dataset {
             claims: 0,
             lines: 0,
             paid: 0.0,
+            billed: 0.0,
             bytes,
             warnings: parsed.warnings.clone(),
         };
@@ -241,6 +266,7 @@ impl Dataset {
                 for svc in services {
                     info.lines += 1;
                     let code = self.codes.id(&svc.code);
+                    let billed_code = svc.billed_code.as_deref().map(|c| self.codes.id(c));
                     let mut adj = Vec::new();
                     let mut pr = 0.0;
                     let mut co_other = 0.0;
@@ -291,6 +317,7 @@ impl Dataset {
                         paid: svc.paid,
                         allowed,
                         units: if svc.units > 0.0 { svc.units } else { 1.0 },
+                        billed_code,
                         adj,
                         remarks,
                         denied,
@@ -331,10 +358,52 @@ impl Dataset {
             claims: 0,
             lines: parsed.rates.len(),
             paid: 0.0,
+            billed: 0.0,
             bytes,
             warnings: parsed.warnings,
         });
         self.contract.extend(parsed.rates);
+    }
+
+    /// Add one file of claims sent.
+    pub fn add_sent(&mut self, name: &str, bytes: usize, batch: crate::claims::Batch) {
+        for w in &batch.warnings {
+            self.warnings.push(format!("{name}: {w}"));
+        }
+        let file = self.files.len() as u32;
+        let payers: std::collections::BTreeSet<String> = batch
+            .claims
+            .iter()
+            .map(|c| crate::contract::normalize_name(&c.payer_name))
+            .collect();
+        self.files.push(FileInfo {
+            kind: "sent",
+            name: name.to_string(),
+            payer: match payers.len() {
+                1 => display_name(&batch.claims[0].payer_name),
+                n => format!("{n} payers"),
+            },
+            payment_date: batch.claims.iter().filter_map(|c| c.submitted).max(),
+            remittances: 0,
+            claims: batch.claims.len(),
+            lines: batch.claims.iter().map(|c| c.lines.len()).sum(),
+            paid: 0.0,
+            billed: batch.claims.iter().map(|c| c.billed()).sum(),
+            bytes,
+            warnings: batch.warnings,
+        });
+        for c in batch.claims {
+            let batch = if c.batch.is_empty() {
+                c.submitted.map(|d| d.to_string()).unwrap_or_default()
+            } else {
+                c.batch.clone()
+            };
+            self.sent.push(SentClaim {
+                file,
+                batch,
+                claim: c,
+            });
+        }
     }
 
     /// Line index range of each claim (lines are stored claim by claim).
@@ -416,6 +485,11 @@ impl Dataset {
             carcs: self.carcs.clone(),
             warnings: self.warnings.clone(),
             contract: self.contract.clone(),
+            // Claims sent are matched against every decision, not the first
+            // pass, so they aren't copied; nor is what was read, as nothing
+            // more is added to this view.
+            sent: Vec::new(),
+            seen: Default::default(),
         })
     }
 

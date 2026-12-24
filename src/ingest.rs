@@ -5,7 +5,9 @@ use crate::model::Dataset;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-const EXTENSIONS: &[&str] = &["835", "edi", "era", "txt", "x12", "dat", "csv", "tsv"];
+const EXTENSIONS: &[&str] = &[
+    "835", "837", "edi", "era", "txt", "x12", "dat", "csv", "tsv",
+];
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if path.is_file() {
@@ -38,7 +40,8 @@ pub fn list_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Parse every 835 and template CSV under the given files or directories.
+/// Parse every 835, template CSV, fee schedule and file of claims sent under
+/// the given files or directories.
 pub fn load_paths(paths: &[PathBuf]) -> Result<Dataset> {
     let label = paths
         .iter()
@@ -65,6 +68,8 @@ pub enum Format {
     X12,
     Csv,
     Contract,
+    /// Claims the practice sent: an 837 or a claims CSV.
+    Sent,
 }
 
 impl Format {
@@ -73,13 +78,55 @@ impl Format {
             Format::X12 => "835",
             Format::Csv => "csv",
             Format::Contract => "contract",
+            Format::Sent => "sent",
         }
     }
 }
 
-/// Parse one file's text (an 835 or a template CSV) into the dataset,
-/// recording failures as warnings. Returns the format when anything was read.
+/// What a file is when it only adds to remittances: a fee schedule or claims
+/// sent. Remittance files (835s and template CSVs) return `None`.
+pub fn companion(text: &str) -> Option<Format> {
+    if crate::csv::is_template(text) {
+        return None;
+    }
+    if crate::contract::is_contract(text) {
+        return Some(Format::Contract);
+    }
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    let x12 = t.starts_with("ISA") || t.starts_with("ST") || t.starts_with("GS");
+    if crate::claims::is_837(text) || (!x12 && crate::claims::looks_like_claims_csv(text)) {
+        return Some(Format::Sent);
+    }
+    None
+}
+
+/// Parse one file's text (an 835, a template CSV, a fee schedule, or claims
+/// sent as an 837 or claims CSV) into the dataset, recording failures as
+/// warnings. Returns the format when anything was read. A file with the same
+/// contents as one already read is skipped, with a warning, so its payments
+/// or claims aren't counted twice.
 pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = h.finish();
+    if let Some((first, format)) = ds.seen.get(&key) {
+        let format = *format;
+        ds.warnings.push(if first == name {
+            format!("{name}: already added; skipped")
+        } else {
+            format!("{name}: the same as {first}, already added; skipped")
+        });
+        return Some(format);
+    }
+    let format = read_text(ds, name, text);
+    if let Some(f) = format {
+        ds.seen.insert(key, (name.to_string(), f));
+    }
+    format
+}
+
+fn read_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
     if crate::csv::is_template(text) {
         return match crate::csv::parse(text) {
             Ok(parsed) => {
@@ -110,17 +157,12 @@ pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
         };
     }
     if crate::claims::is_837(text) {
-        ds.warnings.push(format!(
-            "{name}: this is an 837 of claims to send, not an 835 remittance. Check it on the Check claims page"
-        ));
-        return None;
+        return add_sent(ds, name, text, crate::claims::parse_837(text));
     }
     match parse_835(text) {
         Err(_) if crate::claims::looks_like_claims_csv(text) => {
-            ds.warnings.push(format!(
-                "{name}: these look like claims to send (there is no paid column). Check them on the Check claims page, or add paid amounts to learn from them"
-            ));
-            None
+            let t = text.trim_start_matches('\u{feff}').trim_start();
+            add_sent(ds, name, text, crate::claims::parse_csv(t))
         }
         Ok(parsed) => {
             let ok = !parsed.remittances.is_empty();
@@ -131,5 +173,56 @@ pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
             ds.warnings.push(format!("{name}: {e}"));
             None
         }
+    }
+}
+
+/// Claims sent are kept to match with the remittances that answer them.
+fn add_sent(
+    ds: &mut Dataset,
+    name: &str,
+    text: &str,
+    batch: Result<crate::claims::Batch, String>,
+) -> Option<Format> {
+    match batch {
+        Ok(b) => {
+            ds.add_sent(name, text.len(), b);
+            Some(Format::Sent)
+        }
+        Err(e) => {
+            ds.warnings.push(format!("{name}: {e}"));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_file_twice_is_read_once() {
+        let text = include_str!("../examples/meridian-2026-03-10.835");
+        let mut ds = Dataset::new("test");
+        assert_eq!(add_text(&mut ds, "a.835", text), Some(Format::X12));
+        let (claims, lines, files) = (ds.claims.len(), ds.lines.len(), ds.files.len());
+        assert!(claims > 0);
+        // Again under another name, and again under the same one.
+        assert_eq!(add_text(&mut ds, "a (1).835", text), Some(Format::X12));
+        assert_eq!(add_text(&mut ds, "a.835", text), Some(Format::X12));
+        assert_eq!(
+            (ds.claims.len(), ds.lines.len(), ds.files.len()),
+            (claims, lines, files)
+        );
+        assert_eq!(
+            ds.warnings,
+            [
+                "a (1).835: the same as a.835, already added; skipped",
+                "a.835: already added; skipped"
+            ]
+        );
+        // A different file is still read.
+        let sent = include_str!("../examples/claims-sample.837");
+        assert_eq!(add_text(&mut ds, "sent.837", sent), Some(Format::Sent));
+        assert!(!ds.sent.is_empty());
     }
 }

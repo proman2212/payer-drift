@@ -20,6 +20,8 @@ pub struct Report {
     pub worklist: crate::worklist::Worklist,
     pub rules: crate::rules::RuleBook,
     pub underpaid: crate::underpay::Underpaid,
+    pub matching: crate::matching::Matching,
+    pub analytics: crate::analytics::Analytics,
 }
 
 #[derive(Serialize)]
@@ -69,6 +71,7 @@ pub struct FileRow {
     pub claims: usize,
     pub lines: usize,
     pub paid: f64,
+    pub billed: f64,
     pub bytes: usize,
     pub warnings: usize,
 }
@@ -530,6 +533,7 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
     let rules = crate::rules::mine(ds, &drifts);
     let worklist = crate::worklist::build(all, &drifts, &rules);
     let underpaid = crate::underpay::build(all, &drifts);
+    let matching = crate::matching::build(all, &drifts);
     let mut files: Vec<FileRow> = all
         .files
         .iter()
@@ -541,14 +545,20 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
             claims: f.claims,
             lines: f.lines,
             paid: f.paid,
+            billed: f.billed,
             bytes: f.bytes,
             warnings: f.warnings.len(),
         })
         .collect();
-    // Fee schedules first, then remittances newest first.
+    // Fee schedules first, then claims sent, then remittances newest first.
+    let rank = |k: &str| match k {
+        "contract" => 0,
+        "sent" => 1,
+        _ => 2,
+    };
     files.sort_by(|a, b| {
-        (a.kind != "contract")
-            .cmp(&(b.kind != "contract"))
+        rank(a.kind)
+            .cmp(&rank(b.kind))
             .then(b.payment_date.cmp(&a.payment_date))
             .then(a.name.cmp(&b.name))
     });
@@ -579,5 +589,7 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
         worklist,
         rules,
         underpaid,
+        matching,
+        analytics: crate::analytics::build(all),
     }
 }

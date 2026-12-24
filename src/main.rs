@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use payer_drift::detect::{Config, Drift, fmt_date, fmt_money};
-use payer_drift::{assets, check, era, ingest, model::Dataset, report, server, synth, underpay};
+use payer_drift::{
+    assets, check, era, ingest, matching, model::Dataset, report, server, synth, underpay,
+};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use std::path::{Path, PathBuf};
     name = "payer-drift",
     version,
     about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
-    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift check claims.837 --data ./remits\n  payer-drift underpaid --data ./remits --contract fees.csv\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift check claims.837 --data ./remits\n  payer-drift underpaid --data ./remits --contract fees.csv\n  payer-drift match --data ./remits --sent ./claims-sent\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -20,7 +22,8 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct Source {
-    /// 835 files or directories to learn from (searched recursively).
+    /// 835 files or directories to learn from (searched recursively). Fee
+    /// schedules and 837s of claims sent can go here too.
     #[arg(short, long = "data", value_name = "PATH")]
     data: Vec<PathBuf>,
     /// Use the built-in synthetic practice (the default when no --data is given).
@@ -88,6 +91,26 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         csv: Option<PathBuf>,
     },
+    /// Match claims sent (837s or claims CSVs) with the remittances that
+    /// answer them: claims never answered, batches lost, lines left off or
+    /// paid under another code.
+    Match {
+        #[command(flatten)]
+        source: Source,
+        /// 837 files or claims CSVs of claims sent. They can also go in
+        /// --data. With the demo, they replace the demo's own.
+        #[arg(long, value_name = "FILE")]
+        sent: Vec<PathBuf>,
+        /// List every claim to follow up, not only the oldest.
+        #[arg(long)]
+        all: bool,
+        /// Emit the results as JSON instead.
+        #[arg(long)]
+        json: bool,
+        /// Also write the lines of every claim to follow up to this CSV.
+        #[arg(long, value_name = "FILE")]
+        csv: Option<PathBuf>,
+    },
     /// Check claims before they are sent: every line against the payer
     /// rules and recent changes learned from your remittances.
     Check {
@@ -131,6 +154,10 @@ enum Cmd {
         /// instead, to try `underpaid` on.
         #[arg(long, conflicts_with_all = ["csv", "claims"])]
         contract: bool,
+        /// Write every claim the practice sent, as one 837 file of daily
+        /// batches, instead, to try `match` on.
+        #[arg(long, conflicts_with_all = ["csv", "claims", "contract"])]
+        sent: bool,
         #[arg(long, default_value_t = 835, hide = true)]
         seed: u64,
     },
@@ -211,6 +238,166 @@ fn print_drift(p: &Paint, d: &Drift) {
         format!("p = {:.1e}", d.p_value)
     };
     println!("    {}  ·  onset {}  ·  {p_text}", d.impact_label, d.onset);
+    println!();
+}
+
+fn print_matching(m: &matching::Matching, all: bool) {
+    let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let t = &m.totals;
+    let int = |n: usize| payer_drift::detect::fmt_int(n as f64);
+    let date = |d: Option<chrono::NaiveDate>| d.map(fmt_date).unwrap_or_else(|| "?".into());
+    println!();
+    if !m.ready {
+        println!(
+            "  No claims sent were loaded. Add the 837s you sent (or a claims CSV) with --sent or --data.\n"
+        );
+        return;
+    }
+    println!(
+        "  {}  {} claims sent {} to {}, matched with remittances through {}",
+        p.c("1", "Claims sent"),
+        int(t.sent),
+        date(m.first_sent),
+        date(m.last_sent),
+        date(m.as_of)
+    );
+    println!(
+        "  {} answered ({} paid, {} denied, {} partly)  ·  {} waiting ({})  ·  {}",
+        int(t.answered),
+        int(t.paid),
+        int(t.denied),
+        int(t.partial),
+        int(t.waiting),
+        fmt_money(t.waiting_billed),
+        p.c(
+            if t.overdue > 0 { "31" } else { "2" },
+            &format!(
+                "{} overdue ({})",
+                int(t.overdue),
+                fmt_money(t.overdue_billed)
+            )
+        )
+    );
+    if let (Some(d), Some(w)) = (t.median_days, t.within_30) {
+        println!(
+            "  Median {:.0} days from sending to an answer; {:.0}% answered within 30 days.",
+            d,
+            w * 100.0
+        );
+    }
+    println!();
+    for pat in &m.patterns {
+        let mark = match pat.severity {
+            "high" => p.c("31", "◆"),
+            "medium" => p.c("33", "◆"),
+            _ => p.c("2", "◇"),
+        };
+        println!("  {mark} {}", p.c("1", &pat.title));
+        println!("    {}", pat.detail);
+        println!("    {} {}", p.c("32", "Fix:"), pat.fix);
+        println!(
+            "    {}\n",
+            p.c(
+                "2",
+                &format!(
+                    "{}  ·  {} claims  ·  oldest date of service {}",
+                    fmt_money(pat.amount),
+                    int(pat.claims),
+                    date(pat.oldest_dos)
+                )
+            )
+        );
+    }
+    println!("  {}", p.c("1", "Payers"));
+    for r in &m.payers {
+        let basis = match r.basis {
+            "sent" => format!(
+                "median {:.0} days to answer, overdue after {}",
+                r.median_days.unwrap_or(0.0),
+                r.overdue_after
+            ),
+            "service" => format!(
+                "pays within {} days of service (from remittances), overdue after {}",
+                r.p95_days.unwrap_or(0.0),
+                r.overdue_after
+            ),
+            _ => format!("no remittances yet: overdue after {} days", r.overdue_after),
+        };
+        println!(
+            "    {:<26} {:>6} sent  ·  {basis}  ·  {} waiting  ·  {}",
+            r.payer,
+            int(r.sent),
+            int(r.waiting),
+            p.c(
+                if r.overdue > 0 { "31" } else { "2" },
+                &format!(
+                    "{} overdue ({})",
+                    int(r.overdue),
+                    fmt_money(r.overdue_billed)
+                )
+            )
+        );
+    }
+    println!();
+    let follow: Vec<&matching::ClaimRow> = m
+        .claims
+        .iter()
+        .filter(|c| c.status != "waiting" || all)
+        .collect();
+    let shown = if all {
+        follow.len()
+    } else {
+        follow.len().min(12)
+    };
+    if shown > 0 {
+        println!("  {}", p.c("1", "Claims to follow up"));
+    }
+    for c in follow.iter().take(shown) {
+        let what = match c.status {
+            "overdue" => format!("waiting {} days", c.days),
+            "waiting" => format!(
+                "waiting {} days, expected by {}",
+                c.days,
+                date(c.expected_by)
+            ),
+            _ => c
+                .lines
+                .iter()
+                .filter(|l| matches!(l.status, "missing" | "recoded"))
+                .map(|l| match &l.paid_as {
+                    Some(to) => format!("{} paid as {to}", l.code),
+                    None => format!("{} has no decision", l.code),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        println!(
+            "    {:<13} {:<26} sent {:<18} {:>10}  {what}",
+            c.id,
+            c.payer,
+            date(c.sent_on),
+            fmt_money(c.billed)
+        );
+    }
+    if follow.len() > shown {
+        println!(
+            "    {}",
+            p.c(
+                "2",
+                &format!(
+                    "{} more. Add --all to list them all.",
+                    int(follow.len() - shown)
+                )
+            )
+        );
+    }
+    if m.unmatched.claims > 0 {
+        println!(
+            "\n  {} remittance claims ({} paid) have no claim sent on file: sent another way, or the claim number changed.",
+            int(m.unmatched.claims),
+            fmt_money(m.unmatched.paid)
+        );
+    }
     println!();
 }
 
@@ -669,6 +856,50 @@ fn main() -> Result<()> {
             }
             print_underpaid(u, all);
         }
+        Cmd::Match {
+            source,
+            sent,
+            all,
+            json,
+            csv,
+        } => {
+            let mut ds = load(&source)?;
+            if !sent.is_empty() {
+                if ds.synthetic {
+                    ds.sent.clear();
+                    ds.files.retain(|f| f.kind != "sent");
+                }
+                for f in ingest::list_files(&sent)? {
+                    let text = String::from_utf8_lossy(&std::fs::read(&f)?).into_owned();
+                    let name = f
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("claims.837");
+                    if ingest::add_text(&mut ds, name, &text) != Some(ingest::Format::Sent) {
+                        anyhow::bail!(
+                            "{}: not an 837 or a claims CSV ({})",
+                            f.display(),
+                            ds.warnings.last().map_or("unreadable", |w| w.as_str())
+                        );
+                    }
+                }
+            }
+            let rep = report::build(&ds, &Config::default());
+            let m = &rep.matching;
+            if let Some(path) = &csv {
+                std::fs::write(path, matching::claims_csv(m))?;
+                eprintln!(
+                    "  wrote the lines of {} claims to {}",
+                    m.claims.len(),
+                    path.display()
+                );
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(m)?);
+                return Ok(());
+            }
+            print_matching(m, all);
+        }
         Cmd::Check {
             claims,
             source,
@@ -815,6 +1046,26 @@ fn main() -> Result<()> {
         }
         Cmd::Demo {
             out,
+            sent: true,
+            seed,
+            ..
+        } => {
+            let out = if out == Path::new("demo-835") {
+                PathBuf::from(synth::DEMO_SENT_FILE)
+            } else {
+                out
+            };
+            let f = synth::practice(seed).sent;
+            std::fs::write(&out, &f.content)?;
+            println!(
+                "wrote every claim the demo practice sent ({} daily batches) to {}\n  match them with: payer-drift match --demo --sent {}",
+                f.content.matches("ST*837*").count(),
+                out.display(),
+                out.display()
+            );
+        }
+        Cmd::Demo {
+            out,
             contract: true,
             ..
         } => {
@@ -839,18 +1090,20 @@ fn main() -> Result<()> {
             ..
         } => {
             std::fs::create_dir_all(&out)?;
-            let files = synth::generate(seed);
-            for f in &files {
+            let practice = synth::practice(seed);
+            for f in &practice.remittances {
                 std::fs::write(out.join(&f.name), &f.content)?;
             }
             std::fs::write(
                 out.join(synth::DEMO_CONTRACT_FILE),
                 synth::demo_contract_csv(),
             )?;
+            std::fs::write(out.join(&practice.sent.name), &practice.sent.content)?;
             println!(
-                "wrote {} synthetic 835 files and the practice's fee schedule ({}) to {}",
-                files.len(),
+                "wrote {} synthetic 835 files, the practice's fee schedule ({}) and the claims it sent ({}) to {}",
+                practice.remittances.len(),
                 synth::DEMO_CONTRACT_FILE,
+                practice.sent.name,
                 out.display()
             );
         }

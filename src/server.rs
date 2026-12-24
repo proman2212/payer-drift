@@ -42,6 +42,7 @@ pub struct Inner {
 
 /// Said when only fee schedules are sent over the demo practice.
 pub const NEEDS_REMITTANCES: &str = "a fee schedule is compared with your own remittances: add it together with your 835s or remittance CSV";
+pub const NEEDS_REMITTANCES_SENT: &str = "claims sent are matched with the remittances that answer them: add them together with your 835s or remittance CSV";
 
 impl Inner {
     fn work_file(&self) -> Option<&PathBuf> {
@@ -122,13 +123,20 @@ async fn ingest_file(
     };
     let last = q.rebuild.unwrap_or(1) == 1;
     if g.ds.synthetic {
-        if !crate::csv::is_template(&text) && crate::contract::is_contract(&text) {
+        if let Some(kind) = ingest::companion(&text) {
             let (status, ok, warnings) = if last {
                 g.pending.clear();
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     false,
-                    vec![NEEDS_REMITTANCES.to_string()],
+                    vec![
+                        if kind == ingest::Format::Sent {
+                            NEEDS_REMITTANCES_SENT
+                        } else {
+                            NEEDS_REMITTANCES
+                        }
+                        .to_string(),
+                    ],
                 )
             } else {
                 g.pending.push((name.clone(), text));
@@ -139,7 +147,7 @@ async fn ingest_file(
                 Json(serde_json::json!({
                     "ok": ok,
                     "name": name,
-                    "format": "contract",
+                    "format": kind.label(),
                     "warnings": warnings,
                 })),
             )

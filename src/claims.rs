@@ -29,6 +29,13 @@ pub struct ClaimIn {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub original_ref: String,
     pub lines: Vec<LineIn>,
+    /// When the claim was sent: the 837's creation date (BHT04), or a
+    /// submitted-date column in a CSV.
+    #[serde(skip)]
+    pub submitted: Option<NaiveDate>,
+    /// The 837 transaction it was sent in (BHT03, or the ISA control number).
+    #[serde(skip)]
+    pub batch: String,
 }
 
 impl ClaimIn {
@@ -134,6 +141,12 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
         ..Default::default()
     };
     let mut formats: Vec<&'static str> = Vec::new();
+    // When and in which transaction the claims were sent: BHT04 and BHT03,
+    // falling back to the group's date and the interchange control number.
+    let mut sent_on: Option<NaiveDate> = None;
+    let mut batch = String::new();
+    let mut group_date: Option<NaiveDate> = None;
+    let mut interchange = String::new();
     let mut payer = (String::new(), String::new());
     let mut cur: Option<ClaimIn> = None;
     let mut line: Option<LineIn> = None;
@@ -170,11 +183,25 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
         }
     };
 
+    let ymd = |v: &str| NaiveDate::parse_from_str(v.trim(), "%Y%m%d").ok();
     for s in &segs {
         match s.id {
+            "ISA" => interchange = s.el(13).trim().to_string(),
+            "GS" => group_date = ymd(s.el(4)),
+            "BHT" => {
+                sent_on = ymd(s.el(4)).or(group_date);
+                let r = s.el(3).trim();
+                batch = if r.is_empty() {
+                    interchange.clone()
+                } else {
+                    r.to_string()
+                };
+            }
             "ST" => {
                 finish_claim(&mut out, &mut cur, &mut line, claim_dos);
                 in_claim = false;
+                sent_on = group_date;
+                batch = interchange.clone();
                 let v = s.el(3);
                 formats.push(if v.contains("X222") {
                     "837P"
@@ -208,6 +235,8 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
                     payer_name: payer.0.clone(),
                     payer_id: payer.1.clone(),
                     frequency: freq.to_string(),
+                    submitted: sent_on,
+                    batch: batch.clone(),
                     ..Default::default()
                 });
             }
@@ -388,6 +417,7 @@ enum Col {
     Billed,
     Frequency,
     OriginalRef,
+    Submitted,
 }
 
 fn column_for(header: &str) -> Option<Col> {
@@ -434,6 +464,10 @@ fn column_for(header: &str) -> Option<Col> {
         | "icn"
         | "original_claim_number"
         | "payer_claim_number" => Col::OriginalRef,
+        "submitted" | "submitted_date" | "submitted_on" | "submission_date" | "date_submitted"
+        | "sent" | "sent_date" | "date_sent" | "sent_on" | "bill_date" | "billed_date"
+        | "date_billed" | "billed_on" | "claim_date" | "transmission_date" | "batch_date"
+        | "file_date" => Col::Submitted,
         _ => {
             let stem = h
                 .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -572,6 +606,8 @@ pub fn parse_csv(text: &str) -> Result<Batch, String> {
                     frequency: get(&row, Col::Frequency),
                     original_ref: get(&row, Col::OriginalRef),
                     lines: vec![line],
+                    submitted: parse_date(&get(&row, Col::Submitted)),
+                    batch: String::new(),
                 });
             }
         }
@@ -663,6 +699,7 @@ mod tests {
                     billed: 165.0,
                     dos: Some(d(2026, 12, 14)),
                 }],
+                ..Default::default()
             },
         ]
     }
