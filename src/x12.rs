@@ -76,7 +76,11 @@ pub fn detect_delimiters(input: &str) -> Result<(usize, Delimiters)> {
         Some(i) => i,
         None => {
             // Envelope-less fragment (ST..SE only): fall back to the usual trio.
-            if input.contains("ST*835") || input.contains("CLP*") {
+            if input.contains("ST*835")
+                || input.contains("CLP*")
+                || input.contains("ST*837")
+                || input.contains("CLM*")
+            {
                 return Ok((0, Delimiters::default()));
             }
             bail!("no ISA header found; not an X12 interchange");

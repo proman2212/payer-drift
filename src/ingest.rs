@@ -95,7 +95,19 @@ pub fn add_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
             }
         };
     }
+    if crate::claims::is_837(text) {
+        ds.warnings.push(format!(
+            "{name}: this is an 837 of claims to send, not an 835 remittance. Check it on the Check claims page"
+        ));
+        return None;
+    }
     match parse_835(text) {
+        Err(_) if crate::claims::looks_like_claims_csv(text) => {
+            ds.warnings.push(format!(
+                "{name}: these look like claims to send (there is no paid column). Check them on the Check claims page, or add paid amounts to learn from them"
+            ));
+            None
+        }
         Ok(parsed) => {
             let ok = !parsed.remittances.is_empty();
             ds.add_file(name, text.len(), parsed);

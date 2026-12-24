@@ -230,3 +230,120 @@ fn csv_template_finds_the_same_changes_as_835s() {
         .collect();
     assert_eq!(from_csv, from_835);
 }
+
+fn findings(c: &payer_drift::check::ClaimCheck) -> Vec<&payer_drift::check::Finding> {
+    c.findings
+        .iter()
+        .chain(c.lines.iter().flat_map(|l| &l.findings))
+        .collect()
+}
+
+#[test]
+fn claim_check_flags_each_planted_problem_in_the_sample_batch() {
+    use payer_drift::check::Learned;
+    use payer_drift::synth::{demo_claims_837, demo_dataset};
+    use std::collections::HashSet;
+
+    for seed in [835, 1, 2] {
+        let ds = demo_dataset(seed);
+        let rep = payer_drift::report::build(&ds, &Config::default());
+        let learned = Learned::new(&ds, &rep);
+        let sample = demo_claims_837(&ds);
+        if seed == 835 {
+            assert_eq!(
+                sample,
+                include_str!("../examples/claims-sample.837"),
+                "examples/claims-sample.837 is stale: run `payer-drift demo --claims --out examples/claims-sample.837`"
+            );
+        }
+        // The demo is dated from the end of its data, whatever the day.
+        let far = NaiveDate::from_ymd_opt(2031, 5, 1).unwrap();
+        let res = learned.check(&[("claims.837", &sample)], far);
+        assert_eq!(res.as_of, ds.last_date().unwrap());
+        let s = &res.summary;
+        assert_eq!(
+            (s.claims, s.fix, s.risk, s.review, s.clear),
+            (23, 6, 1, 2, 14),
+            "seed {seed}: {:#?}",
+            s.groups
+        );
+        assert!(s.at_risk > 0.0 && s.at_risk < s.expected);
+
+        // Every payer rule is tripped by the claim planted for it.
+        let hit: HashSet<&str> = res
+            .claims
+            .iter()
+            .flat_map(findings)
+            .filter_map(|f| f.rule.as_deref())
+            .collect();
+        let all: HashSet<&str> = rep.rules.rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(hit, all, "seed {seed}");
+
+        let only = |kind: &str| {
+            let v: Vec<_> = res
+                .claims
+                .iter()
+                .filter(|c| findings(c).iter().any(|f| f.kind == kind))
+                .collect();
+            assert_eq!(v.len(), 1, "seed {seed}: claims with {kind}");
+            v[0]
+        };
+        let dup = only("duplicate");
+        assert_eq!(
+            (dup.payer_id.as_deref(), dup.status),
+            (Some("SMMT7"), "fix")
+        );
+        assert_eq!(dup.at_risk, 0.0, "a paid claim risks no payment");
+        // The corrected Meridian bundling denial carries 59 and is clear.
+        let fixed = only("replaces");
+        assert_eq!(
+            (fixed.payer_id.as_deref(), fixed.status),
+            (Some("MRDN1"), "clear")
+        );
+        assert!(
+            fixed
+                .lines
+                .iter()
+                .any(|l| l.code == "97110" && l.mods.contains("59"))
+        );
+        // The authorization denial resent unchanged trips the rule again.
+        let resent = only("resubmit");
+        assert_eq!(
+            (resent.payer_id.as_deref(), resent.status),
+            (Some("CBLT2"), "fix")
+        );
+        assert!(only("unknown_payer").payer_id.is_none());
+        assert_eq!(only("new_code").payer_id.as_deref(), Some("SMMT7"));
+        // Meridian's change is explained by its rule, so 97110 without
+        // 97140 is not flagged.
+        assert!(
+            res.claims
+                .iter()
+                .all(|c| findings(c).iter().all(|f| f.kind != "change"))
+        );
+    }
+}
+
+#[test]
+fn claim_check_reads_the_csv_template() {
+    use payer_drift::check::Learned;
+    let ds = payer_drift::synth::demo_dataset(835);
+    let rep = payer_drift::report::build(&ds, &Config::default());
+    let learned = Learned::new(&ds, &rep);
+    let res = learned.check(
+        &[("claims.csv", payer_drift::claims::TEMPLATE)],
+        NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+    );
+    let status = |id: &str| res.claims.iter().find(|c| c.id == id).unwrap().status;
+    assert_eq!(res.files[0].format, "csv");
+    assert_eq!(status("NS26-030101"), "risk");
+    assert_eq!(status("NS26-030102"), "fix");
+    assert_eq!(status("NS26-030103"), "clear");
+    assert_eq!(status("NS26-030104"), "clear");
+    // A file that can't be read is reported, not fatal.
+    let res = learned.check(
+        &[("notes.txt", "hello")],
+        NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+    );
+    assert!(res.claims.is_empty() && !res.files[0].warnings.is_empty());
+}

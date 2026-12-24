@@ -1,0 +1,7 @@
+claim_id,payer_name,payer_id,date_of_service,procedure_code,modifiers,units,billed
+NS26-030101,Meridian Mutual,MRDN1,2026-12-15,97110,GP,2,124.00
+NS26-030101,Meridian Mutual,MRDN1,2026-12-15,97140,GP,1,58.00
+NS26-030102,Northwind Health,NWHLT,2026-12-15,97110,GP,4,248.00
+NS26-030103,Aurora Health Partners,AURHP,2026-12-16,99213,25,1,165.00
+NS26-030103,Aurora Health Partners,AURHP,2026-12-16,20610,RT,1,175.00
+NS26-030104,Summit Shield,SMMT7,2026-12-16,73562,RT,1,110.00

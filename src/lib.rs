@@ -2,6 +2,8 @@
 //! and flags the moment it changes.
 
 pub mod assets;
+pub mod check;
+pub mod claims;
 pub mod codes;
 pub mod csv;
 pub mod detect;

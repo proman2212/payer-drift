@@ -201,6 +201,7 @@ const store = {
 
 const wlDefaults = () => ({ view: "todo", payer: "all", cat: "all", team: "all", who: "all", q: "", sort: "priority", shown: 50, sel: new Set(), open: null, drift: null, rule: null });
 const rulesDefaults = () => ({ payer: "all", cat: "all", q: "", sort: "monthly" });
+const checkDefaults = () => ({ result: null, view: "todo", payer: "all", q: "", group: null, open: new Set(), shown: 60, autoTried: false, quick: null, quickResult: null });
 
 const state = {
   report: null,
@@ -221,6 +222,8 @@ const state = {
   wl: wlDefaults(),
   // rules page filters
   rules: rulesDefaults(),
+  // claim check: the last batch checked and the one-claim form
+  check: checkDefaults(),
 };
 
 const app = document.getElementById("app");
@@ -288,6 +291,7 @@ function parseRoute() {
   if (name === "data") return { name: "data" };
   if (name === "worklist") return { name: "worklist", key: id };
   if (name === "rules") return { name: "rules", id };
+  if (name === "check") return { name: "check" };
   return { name: "overview" };
 }
 
@@ -329,6 +333,7 @@ function topbar(route) {
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
         link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
         link("#/rules", "Rules", route.name === "rules"),
+        link("#/check", el("span", {}, "Check", el("span", { class: "nav-long" }, " claims")), route.name === "check"),
         link("#/payers", "Payers", route.name === "payers" || route.name === "payer"),
         link("#/data", el("span", {}, "Data", el("span", { class: "nav-long" }, " & method")), route.name === "data"),
       ),
@@ -1585,7 +1590,7 @@ function dataPage() {
 const READABLE = /\.(835|edi|era|txt|x12|dat|csv|tsv)$/i;
 
 // Files from a drop, including the contents of dropped folders.
-async function dropped(dt) {
+async function dropped(dt, readable = READABLE) {
   const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
   if (!entries.length || entries.every((e) => e.isFile)) return [...dt.files];
   const out = [];
@@ -1601,7 +1606,7 @@ async function dropped(dt) {
     }
   };
   for (const e of entries) await walk(e);
-  return out.filter((f) => READABLE.test(f.name) || !f.name.includes("."));
+  return out.filter((f) => readable.test(f.name) || !f.name.includes("."));
 }
 
 async function addFiles(files, ui, fromFolder) {
@@ -1695,6 +1700,26 @@ function loadEngine() {
         const len = x.pd_build(now.getTime() / 1000, -now.getTimezoneOffset());
         return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
       },
+      // Load the synthetic demo practice, so its claims can be checked.
+      demo: () => x.pd_demo(),
+      // Check files of claims ([{ name, text }]) against what was learned.
+      check(files) {
+        for (const f of files) {
+          const n = enc.encode(f.name);
+          const d = enc.encode(f.text);
+          const np = put(n);
+          const dp = put(d);
+          try {
+            x.pd_check_add(np, n.length, dp, d.length);
+          } finally {
+            x.pd_free(np, n.length);
+            x.pd_free(dp, d.length);
+          }
+        }
+        const now = new Date();
+        const len = x.pd_check(now.getTime() / 1000, -now.getTimezoneOffset());
+        return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+      },
     };
   })();
   enginePromise.catch(() => { enginePromise = null; });
@@ -1728,7 +1753,10 @@ async function ingestLocal(files, ui) {
     ui.status.textContent = "This copy can’t read files. Open the live demo, or run payer-drift on your computer.";
     return;
   }
-  if (!state.local) eng.reset();
+  if (!state.local) {
+    eng.reset();
+    engineDemo = false;
+  }
   const total = files.reduce((a, f) => a + f.size, 0) || 1;
   let ok = 0, failed = 0, done = 0;
   for (let i = 0; i < files.length; i++) {
@@ -1763,7 +1791,10 @@ async function ingestLocal(files, ui) {
   if (!ok) {
     const w = report.warnings[report.warnings.length - 1];
     ui.status.textContent = `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s or a template CSV${w ? `: ${w.replace(/^[^:]+:\s*/, "")}` : "."}`;
-    if (!state.local) eng.reset();
+    if (!state.local) {
+      eng.reset();
+      engineDemo = false;
+    }
     return;
   }
   state.local = true;
@@ -1778,6 +1809,7 @@ async function restoreDemo() {
   } else {
     state.report = JSON.parse(document.getElementById("pd-data").textContent);
     state.local = false;
+    engineDemo = false;
     enginePromise?.then((e) => e.reset()).catch(() => {});
   }
   resetWorklist();
@@ -1966,6 +1998,7 @@ function resetWorklist() {
   closeDrawer();
   state.wl = wlDefaults();
   state.rules = rulesDefaults();
+  state.check = checkDefaults();
   wlCache = null;
   work.load().then(() => {
     wlCache = null;
@@ -2857,6 +2890,7 @@ function rulesPage(route) {
         ? el(
             "div",
             { class: "btn-row" },
+            el("a", { class: "btn primary", href: "#/check" }, icon("shield", "i sm"), "Check claims against these"),
             el("button", { class: "btn", type: "button", onclick: copyChecklist }, icon("copy", "i sm"), "Copy billing checklist"),
             el("button", { class: "btn", type: "button", onclick: exportRules }, icon("download", "i sm"), "Export CSV"),
           )
@@ -3107,7 +3141,7 @@ function exportRules() {
   const a = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: "payer-rules.csv" });
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
 }
 
 function payerRulesCard(p) {
@@ -3139,6 +3173,624 @@ function driftRuleLink(d) {
   );
 }
 
+/* ============================================================ claim check */
+
+let checkRefs = null;
+// The browser engine holds the demo practice (static mode, demo data).
+let engineDemo = false;
+
+const CHECKABLE = /\.(837|edi|x12|txt|dat|csv|tsv|clm)$/i;
+const DENIAL_KINDS = ["denial_spike", "new_code", "adjustment_spike"];
+
+const CHECK_STATUS = {
+  fix: { label: "Likely denied", icon: "octagon" },
+  risk: { label: "At risk", icon: "triangle" },
+  review: { label: "Review", icon: "info" },
+  clear: { label: "Clear", icon: "checkCircle" },
+};
+const SEVERITY = {
+  fix: { label: "Likely denied", icon: "octagon" },
+  risk: { label: "At risk", icon: "triangle" },
+  note: { label: "Worth a look", icon: "info" },
+  info: { label: "Good to know", icon: "bulb" },
+};
+const CHECK_VIEWS = { todo: "Needs a fix", review: "Review", clear: "Clear", all: "All" };
+
+function checkStatusPill(status) {
+  const s = CHECK_STATUS[status] || CHECK_STATUS.clear;
+  return el("span", { class: `ck-pill ${status}` }, icon(s.icon, "i xs"), s.label);
+}
+
+const lineLabel = (l) => `${l.code}${l.mods ? `-${l.mods.split(":").join("-")}` : ""}${l.units !== 1 ? ` ×${fmtInt(l.units)}` : ""}`;
+const lineWorst = (l) => l.findings.find((f) => f.severity !== "info")?.severity || "ok";
+const claimFindings = (c) => [...c.findings, ...c.lines.flatMap((l) => l.findings.map((f) => ({ ...f, line: l })))];
+const changeCount = () => drifts().filter((d) => isAttention(d) && DENIAL_KINDS.includes(d.kind)).length;
+
+/** Check files of claims: [{ name, text }]. Resolves to the check results. */
+async function runCheck(files) {
+  if (state.mode === "server") {
+    const res = await fetch("api/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(files) });
+    if (!res.ok) throw new Error(`the check failed (${res.status})`);
+    return res.json();
+  }
+  const eng = await loadEngine();
+  try {
+    if (!state.local && !engineDemo) {
+      eng.demo();
+      engineDemo = true;
+    }
+    return eng.check(files);
+  } catch (err) {
+    // A trap leaves the module unusable: start fresh next time.
+    enginePromise = null;
+    engineDemo = false;
+    state.local = false;
+    throw err;
+  }
+}
+
+function checkDone(res, ui) {
+  const c = state.check;
+  c.result = res;
+  c.view = res.summary.fix + res.summary.risk ? "todo" : "all";
+  c.payer = "all";
+  c.q = "";
+  c.group = null;
+  c.open = new Set(res.claims.filter((x) => x.status === "fix" || x.status === "risk").slice(0, 1).map((x) => x.id + x.file));
+  c.shown = 60;
+  if (ui) {
+    const s = res.summary;
+    ui.status.textContent = res.claims.length
+      ? `${plural(s.claims, "claim")} checked: ${s.fix + s.risk ? `${fmtInt(s.fix + s.risk)} to fix before sending` : "nothing to fix"}.`
+      : "No claims could be read from these files.";
+  }
+  renderCheckResults();
+  if (checkRefs && res.claims.length && ui) checkRefs.results.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+}
+
+async function checkFiles(files, ui) {
+  files = files.filter((f) => !f.name.startsWith("."));
+  if (!files.length) {
+    ui.status.textContent = "No files to check.";
+    return;
+  }
+  ui.dz.classList.add("busy");
+  ui.progress.style.width = "30%";
+  ui.status.textContent = state.mode === "server" || state.local || engineDemo ? `Checking ${plural(files.length, "file")}…` : "Learning the demo practice’s payers, then checking…";
+  try {
+    const texts = await Promise.all(files.map(async (f) => ({ name: f.name, text: await f.text() })));
+    await nextFrame();
+    const res = await runCheck(texts);
+    ui.progress.style.width = "100%";
+    checkDone(res, ui);
+  } catch (err) {
+    ui.status.textContent = `Couldn’t check these claims: ${err.message || err}`;
+  } finally {
+    ui.dz.classList.remove("busy");
+  }
+}
+
+function sampleText() {
+  return document.getElementById("pd-claims-sample")?.textContent.trim() || "";
+}
+
+async function checkSample(ui) {
+  const text = sampleText();
+  if (!text) return;
+  ui = ui || checkRefs?.ui;
+  if (ui) {
+    ui.dz.classList.add("busy");
+    ui.progress.style.width = "30%";
+    ui.status.textContent = state.mode === "server" || engineDemo ? "Checking the sample batch…" : "Learning the demo practice’s payers, then checking its next batch…";
+  }
+  try {
+    await nextFrame();
+    const res = await runCheck([{ name: "demo-claims.837", text: `${text}\n` }]);
+    if (ui) ui.progress.style.width = "100%";
+    checkDone(res, null);
+    if (ui) ui.status.textContent = "Showing the demo practice’s next batch: 23 claims dated the week after its last remittance.";
+  } catch (err) {
+    if (ui) ui.status.textContent = `Couldn’t check the sample: ${err.message || err}`;
+  } finally {
+    ui?.dz.classList.remove("busy");
+  }
+}
+
+function downloadClaimsTemplate() {
+  const t = document.getElementById("pd-claims-template")?.textContent.trim() || "claim_id,payer_name,payer_id,date_of_service,procedure_code,modifiers,units,billed";
+  const a = el("a", { href: URL.createObjectURL(new Blob([`${t}\n`], { type: "text/csv" })), download: "claims-template.csv" });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
+}
+
+function checkPage() {
+  const r = state.report;
+  const c = state.check;
+  const server = state.mode === "server";
+  const canCheck = server || state.engine !== "missing";
+  const page = el("main", { class: "page", id: "main" });
+  const headActions = el("div", { class: "btn-row" });
+  page.appendChild(
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        {},
+        el("span", { class: "eyebrow" }, icon("shield", "i sm"), "Claim check"),
+        el("h1", {}, "Catch denials ", el("em", {}, "before"), " you send."),
+        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Fix them while they’re still drafts."),
+        el(
+          "p",
+          { class: "source-line" },
+          icon(server ? "database" : "lock", "i sm"),
+          `${server ? "Checked by payer-drift on this computer" : "Checked in this browser"} against ${plural(ruleList().length, "payer rule")} and ${plural(changeCount(), "recent change")}`,
+          r.meta.synthetic ? ` · the demo is dated ${fmtDate(r.meta.last_date, "long")}, the end of its data` : "",
+        ),
+      ),
+      headActions,
+    ),
+  );
+
+  // Intake: a batch, or one claim typed in.
+  const progress = el("i", {});
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canCheck ? "837P, 837I or a claims CSV · as many files as you like" : "This copy of the dashboard can’t check claims where it’s open now.");
+  const ui = { status, progress, dz: null };
+  const pick = () => {
+    const input = el("input", { type: "file", multiple: true, accept: ".837,.edi,.x12,.txt,.dat,.clm,.csv,.tsv,text/csv,text/plain", style: { display: "none" }, onchange: (e) => { checkFiles([...e.target.files], ui); input.remove(); } });
+    document.body.appendChild(input);
+    input.click();
+  };
+  const dz = el(
+    "div",
+    {
+      class: `dropzone big${canCheck ? "" : " disabled"}`,
+      ondragover: (e) => { if (!canCheck) return; e.preventDefault(); dz.classList.add("over"); },
+      ondragleave: () => dz.classList.remove("over"),
+      ondrop: (e) => { if (!canCheck) return; e.preventDefault(); dz.classList.remove("over"); dropped(e.dataTransfer, CHECKABLE).then((files) => checkFiles(files, ui)); },
+    },
+    el("div", { class: "dz-icon" }, icon("shield")),
+    el("h4", {}, canCheck ? "Drop claims to check" : "Checking needs the live dashboard"),
+    status,
+    canCheck
+      ? el(
+          "div",
+          { class: "btn-row" },
+          el("button", { class: "btn primary", type: "button", onclick: pick }, icon("file", "i sm"), "Choose files"),
+          r.meta.synthetic && sampleText() ? el("button", { class: "btn", type: "button", onclick: () => checkSample(ui) }, icon("sparkle", "i sm"), "Check the sample batch") : null,
+        )
+      : el("p", { class: "muted" }, "Open the ", el("a", { href: LIVE_DEMO_URL.replace("#/data", "#/check"), target: "_blank", rel: "noopener" }, "live demo"), ", or run ", el("code", {}, "payer-drift serve"), " on your computer."),
+    el("div", { class: "progress" }, progress),
+  );
+  ui.dz = dz;
+  const privacy = el(
+    "div",
+    { class: "privacy-note" },
+    icon("lock", "i sm"),
+    el(
+      "span",
+      {},
+      el("strong", {}, "Checked, then forgotten. "),
+      server ? "Claims go only to the payer-drift program on this machine and aren’t stored. " : "Claims are checked by the engine inside this tab and never uploaded or stored. ",
+      "Patient names, member IDs and diagnoses are skipped as the file is read. ",
+      el("button", { class: "link-btn", type: "button", onclick: downloadClaimsTemplate }, "Download the CSV template"),
+      ".",
+    ),
+  );
+  const quick = el("div", { class: "quick" });
+  page.appendChild(el("section", { class: "card intake check-intake" }, el("div", { class: "intake-drop" }, dz, privacy), quick));
+  const results = el("section", { class: "ck-results", "aria-label": "Check results" });
+  page.appendChild(results);
+  checkRefs = { page, results, ui, headActions, quick };
+  buildQuick(canCheck);
+  renderCheckResults();
+  if (r.meta.synthetic && !c.result && !c.autoTried && canCheck && sampleText()) {
+    c.autoTried = true;
+    setTimeout(() => { if (checkRefs?.page === page) checkSample(ui); }, 120);
+  }
+  return page;
+}
+
+/* --------------------------------------------------- one claim, live */
+
+function quickDefaults() {
+  const r = state.report;
+  const ids = r.payers.map((p) => p.id);
+  if (r.meta.synthetic && ids.includes("NWHLT")) {
+    return { payer: "NWHLT", other: "", dos: r.meta.last_date, lines: [{ code: "97110", mods: "GP", units: "4" }, { code: "97112", mods: "GP", units: "1" }] };
+  }
+  return { payer: ids[0] || "other", other: "", dos: isoDay(wlAsOf()), lines: [{ code: "", mods: "", units: "1" }] };
+}
+
+let quickTimer = null;
+let quickSeq = 0;
+
+function buildQuick(canCheck) {
+  const host = checkRefs.quick;
+  host.textContent = "";
+  const c = state.check;
+  const q = (c.quick ??= quickDefaults());
+  const payers = state.report.payers;
+  const schedule = () => {
+    clearTimeout(quickTimer);
+    quickTimer = setTimeout(runQuick, 260);
+  };
+  const payerSel = el(
+    "select",
+    { class: "select", id: "q-payer", onchange: (e) => { q.payer = e.target.value; buildQuick(canCheck); runQuick(); } },
+    ...payers.map((p) => el("option", { value: p.id }, p.name)),
+    el("option", { value: "other" }, "Another payer…"),
+  );
+  payerSel.value = payers.some((p) => p.id === q.payer) ? q.payer : "other";
+  const codes = (payers.find((p) => p.id === q.payer)?.codes || []).slice(0, 60);
+  const listId = "q-codes";
+  const line = (ln, i) =>
+    el(
+      "div",
+      { class: "q-line" },
+      el("input", { class: "search-input mono", value: ln.code, list: listId, placeholder: "97110", maxlength: 7, autocomplete: "off", spellcheck: "false", "aria-label": `Line ${i + 1} code`, oninput: (e) => { ln.code = e.target.value.trim().toUpperCase(); schedule(); } }),
+      el("input", { class: "search-input mono", value: ln.mods, placeholder: "GP, 59", autocomplete: "off", spellcheck: "false", "aria-label": `Line ${i + 1} modifiers`, oninput: (e) => { ln.mods = e.target.value; schedule(); } }),
+      el("input", { class: "search-input mono", type: "number", min: 1, step: 1, value: ln.units, "aria-label": `Line ${i + 1} units`, oninput: (e) => { ln.units = e.target.value; schedule(); } }),
+      el("button", { class: "icon-btn sm", type: "button", title: "Remove line", "aria-label": `Remove line ${i + 1}`, disabled: q.lines.length === 1 ? "" : null, onclick: () => { q.lines.splice(i, 1); buildQuick(canCheck); runQuick(); } }, icon("x", "i sm")),
+    );
+  const verdict = el("div", { class: "verdict", "aria-live": "polite" });
+  host.append(
+    el("div", { class: "q-head" }, el("h4", {}, "Check one claim"), el("p", {}, "Type it the way you’d bill it. The verdict updates as you type.")),
+    el(
+      "div",
+      { class: "q-grid" },
+      el("label", { class: "q-field" }, el("span", {}, "Payer"), payerSel),
+      el("label", { class: "q-field" }, el("span", {}, "Date of service"), el("input", { class: "search-input", type: "date", value: q.dos || "", oninput: (e) => { q.dos = e.target.value; schedule(); } })),
+      payerSel.value === "other" ? el("label", { class: "q-field wide" }, el("span", {}, "Payer name"), el("input", { class: "search-input", value: q.other, placeholder: "As it appears on the claim", oninput: (e) => { q.other = e.target.value; schedule(); } })) : null,
+    ),
+    el("div", { class: "q-lines", role: "group", "aria-label": "Service lines" }, el("div", { class: "q-line q-cols", "aria-hidden": "true" }, el("span", {}, "Code"), el("span", {}, "Modifiers"), el("span", {}, "Units"), el("span", {})), ...q.lines.map(line)),
+    el("datalist", { id: listId }, ...codes.map((x) => el("option", { value: x.code }, x.label))),
+    q.lines.length < 8 ? el("button", { class: "btn ghost sm q-add", type: "button", onclick: () => { q.lines.push({ code: "", mods: "", units: "1" }); buildQuick(canCheck); host.querySelector(".q-line:last-of-type input")?.focus(); } }, el("span", { "aria-hidden": "true" }, "+"), "Add a line") : null,
+    verdict,
+  );
+  checkRefs.verdict = verdict;
+  if (!canCheck) verdict.appendChild(el("p", { class: "muted" }, "Checking needs the live dashboard or payer-drift on your computer."));
+  else if (c.quickResult) renderVerdict(c.quickResult);
+  else runQuick();
+}
+
+function quickCsv() {
+  const q = state.check.quick;
+  const p = state.report.payers.find((x) => x.id === q.payer);
+  const esc = (v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+  const rows = q.lines
+    .filter((l) => l.code.length >= 4)
+    .map((l) => [ "Typed claim", p ? p.name : q.other, p ? p.id : "", q.dos || "", l.code, l.mods.replace(/[^A-Za-z0-9]+/g, ":"), Number(l.units) > 0 ? Number(l.units) : 1 ].map(esc).join(","));
+  return rows.length && (p || q.other.trim()) ? `claim_id,payer_name,payer_id,date_of_service,procedure_code,modifiers,units\n${rows.join("\n")}\n` : "";
+}
+
+async function runQuick() {
+  const v = checkRefs?.verdict;
+  if (!v) return;
+  const text = quickCsv();
+  const seq = ++quickSeq;
+  if (!text) {
+    state.check.quickResult = null;
+    v.textContent = "";
+    v.appendChild(el("p", { class: "v-empty" }, icon("info", "i sm"), "Add a payer and a procedure code to check."));
+    return;
+  }
+  v.classList.add("busy");
+  if (!v.childElementCount || state.mode !== "server") {
+    v.textContent = "";
+    v.appendChild(el("p", { class: "v-empty" }, el("span", { class: "spinner", "aria-hidden": "true" }), state.mode === "server" || state.local || engineDemo ? "Checking…" : "Learning the demo practice’s payers…"));
+    await nextFrame();
+  }
+  try {
+    const res = await runCheck([{ name: "Typed claim", text }]);
+    if (seq !== quickSeq) return;
+    state.check.quickResult = res.claims[0] || null;
+    renderVerdict(state.check.quickResult);
+  } catch (err) {
+    if (seq !== quickSeq) return;
+    v.textContent = "";
+    v.appendChild(el("p", { class: "v-empty" }, icon("alert", "i sm"), `Couldn’t check it: ${err.message || err}`));
+  } finally {
+    v.classList.remove("busy");
+  }
+}
+
+function renderVerdict(claim) {
+  const v = checkRefs?.verdict;
+  if (!v) return;
+  v.textContent = "";
+  if (!claim) {
+    v.appendChild(el("p", { class: "v-empty" }, icon("info", "i sm"), "Add a payer and a procedure code to check."));
+    return;
+  }
+  v.className = `verdict st-${claim.status}`;
+  const found = claimFindings(claim).filter((f) => f.severity !== "info");
+  const notes = claimFindings(claim).filter((f) => f.severity === "info");
+  const money = claim.expected != null ? `Expect about ${fmtMoney(claim.expected)}${claim.at_risk >= 0.5 ? ` · ${fmtMoney(claim.at_risk)} at risk` : ""}` : "";
+  v.append(el("div", { class: "v-top" }, checkStatusPill(claim.status), money ? el("span", { class: "v-money" }, money) : null));
+  if (!found.length) {
+    v.appendChild(el("p", { class: "v-clear" }, claim.payer_id ? `Nothing learned from ${claim.payer} says this claim will be denied.` : `No remittances from ${claim.payer} yet, so there’s nothing to check it against.`));
+  }
+  for (const f of found.slice(0, 3)) v.appendChild(findingNode(f, { compact: true }));
+  for (const f of notes.slice(0, found.length ? 1 : 2)) v.appendChild(findingNode(f, { compact: true }));
+}
+
+/* ------------------------------------------------------------ results */
+
+function findingNode(f, { compact = false } = {}) {
+  const sev = SEVERITY[f.severity] || SEVERITY.info;
+  const showRate = f.rate != null && (f.kind === "rule" || f.kind === "change");
+  const links = [
+    f.rule ? el("a", { href: `#/rules/${encodeURIComponent(f.rule)}` }, icon("flask", "i xs"), "See the rule") : null,
+    f.drift && f.kind !== "rule" ? el("a", { href: `#/drift/${encodeURIComponent(f.drift)}` }, icon("activity", "i xs"), "See the change") : null,
+    f.worklist ? el("a", { href: `#/worklist/${encodeURIComponent(f.worklist)}` }, icon("table", "i xs"), "Open the denial") : null,
+  ].filter(Boolean);
+  return el(
+    "div",
+    { class: `ck-finding sev-${f.severity}` },
+    el("span", { class: "f-sev" }, icon(sev.icon, "i sm")),
+    el(
+      "div",
+      { class: "f-body" },
+      el("p", { class: "f-label" }, sev.label, showRate ? ` · ${fmtPct(f.rate, 0)} of lines like this denied` : "", f.line && compact ? ` · ${lineLabel(f.line)}` : ""),
+      el("p", { class: "f-title" }, f.title.replace(/\.$/, "")),
+      !compact && f.detail ? el("p", { class: "f-detail" }, f.detail) : null,
+      f.action ? el("p", { class: "f-fix" }, el("b", {}, "Fix: "), f.action) : null,
+      links.length ? el("p", { class: "f-links" }, ...links) : null,
+    ),
+  );
+}
+
+function checkFiltered() {
+  const c = state.check;
+  const res = c.result;
+  if (!res) return [];
+  const q = c.q.trim().toLowerCase();
+  return res.claims.filter((x) => {
+    if (c.group) return claimFindings(x).some((f) => f.key === c.group);
+    if (c.view === "todo" && !(x.status === "fix" || x.status === "risk")) return false;
+    if (c.view === "review" && x.status !== "review") return false;
+    if (c.view === "clear" && x.status !== "clear") return false;
+    if (c.payer !== "all" && (x.payer_id || `?${x.payer}`) !== c.payer) return false;
+    if (q) {
+      const hay = [x.id, x.file, x.payer, x.frequency === "7" ? "replacement corrected" : "", CHECK_STATUS[x.status].label, ...x.lines.map((l) => `${l.code} ${l.mods || ""}`), ...claimFindings(x).map((f) => `${f.title} ${f.carc || ""}`)].join(" ").toLowerCase();
+      if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+}
+
+function renderCheckResults() {
+  if (!checkRefs) return;
+  const { results: host, headActions } = checkRefs;
+  host.textContent = "";
+  headActions.textContent = "";
+  const res = state.check.result;
+  if (!res) return;
+  const s = res.summary;
+  if (res.claims.length) {
+    headActions.append(
+      el("button", { class: "btn", type: "button", onclick: copyFixList, disabled: s.fix + s.risk + s.review ? null : "" }, icon("copy", "i sm"), "Copy fix list"),
+      el("button", { class: "btn", type: "button", onclick: exportCheck }, icon("download", "i sm"), "Export CSV"),
+    );
+  }
+  const problems = res.files.filter((f) => f.warnings.length);
+  const notes = problems.length
+    ? el("details", { class: "card ck-notes" }, el("summary", {}, icon("alert", "i sm"), `Reading notes for ${plural(problems.length, "file")}`), el("ul", { class: "notes muted" }, ...problems.flatMap((f) => f.warnings.slice(0, 8).map((w) => el("li", {}, el("span", { class: "mono" }, f.name), `: ${w}`)))))
+    : null;
+  if (!res.claims.length) {
+    host.append(el("div", { class: "card empty-state" }, el("h2", {}, "No claims could be read"), el("p", {}, "Payer Drift reads 837P and 837I batches, and CSVs with a payer and a procedure code on each row. Download the CSV template to see the columns.")), notes || "");
+    return;
+  }
+  const tile = (label, ic, value, small, sub) =>
+    el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
+  const toFix = s.fix + s.risk;
+  host.append(
+    el("h2", { class: "ck-heading" }, `${plural(s.claims, "claim")} checked`, el("span", { class: "muted" }, `${res.files.filter((f) => f.claims).map((f) => f.name).join(", ")} · as of ${fmtDate(res.as_of, "long")}`)),
+    el(
+      "section",
+      { class: "kpis", "aria-label": "Check figures" },
+      tile("Fix before sending", "octagon", fmtInt(toFix), `of ${fmtInt(s.claims)}`, toFix ? `${fmtInt(s.fix)} likely denied · ${fmtInt(s.risk)} at risk` : "Nothing learned says these will be denied"),
+      tile("Payments at risk", "dollar", fmtMoney(s.at_risk), null, s.expected > 0 ? `of about ${fmtMoney(s.expected)} these claims should pay` : "No payer history to value them"),
+      tile("Worth a look", "info", fmtInt(s.review), null, s.review ? "New payers, new codes or resent claims" : "Nothing unusual"),
+      tile("Clear to send", "checkCircle", fmtInt(s.clear), null, `${fmtPct(s.claims ? s.clear / s.claims : 0, 0)} of the batch · ${plural(s.lines, "line")} in all`),
+    ),
+  );
+  if (notes) host.appendChild(notes);
+
+  const groups = s.groups.slice(0, 8);
+  if (groups.length) {
+    const c = state.check;
+    host.appendChild(
+      el(
+        "section",
+        { class: "card ck-groups" },
+        el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "What to fix first"), el("p", { class: "card-sub" }, "Each problem once, across every claim it touches, worst first. Fix the cause and the claims under it clear."))),
+        el(
+          "ul",
+          { class: "ck-group-list" },
+          ...groups.map((g) =>
+            el(
+              "li",
+              { class: `ck-group sev-${g.severity}${c.group === g.key ? " is-on" : ""}` },
+              el("span", { class: "g-sev", title: SEVERITY[g.severity].label }, icon(SEVERITY[g.severity].icon, "i sm")),
+              el("div", { class: "g-main" }, el("p", { class: "g-title" }, g.title.replace(/\.$/, "")), g.action ? el("p", { class: "g-fix" }, g.action) : null),
+              el("div", { class: "g-figs" }, el("strong", {}, plural(g.claims, "claim")), el("span", {}, g.at_risk >= 0.5 ? `${fmtMoney(g.at_risk)} at risk` : g.kind === "duplicate" ? "Don’t resend" : SEVERITY[g.severity].label)),
+              el(
+                "div",
+                { class: "g-actions" },
+                el("button", { class: "btn sm", type: "button", "aria-pressed": c.group === g.key ? "true" : "false", onclick: () => { c.group = c.group === g.key ? null : g.key; c.open = new Set(); renderCheckResults(); checkRefs.tableHost?.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" }); } }, c.group === g.key ? "Showing" : "Show claims"),
+                g.rule ? el("a", { class: "btn ghost sm", href: `#/rules/${encodeURIComponent(g.rule)}` }, "Rule") : g.drift ? el("a", { class: "btn ghost sm", href: `#/drift/${encodeURIComponent(g.drift)}` }, "Change") : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  const toolbar = el("div", { class: "toolbar wl-toolbar", role: "group", "aria-label": "Claim filters" });
+  const tableHost = el("section", { class: "card ck-table-card" });
+  host.append(toolbar, tableHost);
+  checkRefs.tableHost = tableHost;
+  buildCheckToolbar(toolbar);
+  renderCheckTable();
+}
+
+function buildCheckToolbar(host) {
+  const c = state.check;
+  const res = c.result;
+  const counts = { todo: res.summary.fix + res.summary.risk, review: res.summary.review, clear: res.summary.clear, all: res.summary.claims };
+  const seg = el(
+    "div",
+    { class: "seg wl-seg", role: "group", "aria-label": "Claims by verdict" },
+    ...Object.entries(CHECK_VIEWS).map(([k, label]) =>
+      el("button", { type: "button", "aria-pressed": !c.group && c.view === k ? "true" : "false", onclick: () => { c.view = k; c.group = null; renderCheckResults(); } }, label, el("span", { class: "n" }, fmtInt(counts[k]))),
+    ),
+  );
+  const payers = [...new Map(res.claims.map((x) => [x.payer_id || `?${x.payer}`, x.payer])).entries()];
+  const sel = el("select", { class: "select", "aria-label": "Filter by payer", onchange: (e) => { c.payer = e.target.value; renderCheckTable(); } }, el("option", { value: "all" }, "All payers"), ...payers.map(([id, name]) => el("option", { value: id }, name)));
+  sel.value = c.payer;
+  const search = el("input", { class: "search-input", type: "search", placeholder: "Claim, code, payer, reason…", "aria-label": "Search claims", value: c.q, oninput: (e) => { c.q = e.target.value; renderCheckTable(); } });
+  host.append(seg, sel, el("div", { class: "search-wrap" }, icon("search", "i sm"), search));
+  checkRefs.search = search;
+}
+
+function renderCheckTable() {
+  const host = checkRefs?.tableHost;
+  if (!host) return;
+  host.textContent = "";
+  const c = state.check;
+  const list = checkFiltered();
+  const group = c.group ? c.result.summary.groups.find((g) => g.key === c.group) : null;
+  host.appendChild(
+    el(
+      "div",
+      { class: "card-head" },
+      el("div", {}, el("h3", { class: "card-title" }, group ? plural(list.length, "claim") : `${plural(list.length, "claim")}${c.view === "all" ? "" : ` · ${CHECK_VIEWS[c.view].toLowerCase()}`}`), el("p", { class: "card-sub" }, group ? group.title.replace(/\.$/, "") : "Worst first. Open a claim to see each line, why it’s flagged and how to fix it.")),
+      group ? el("button", { class: "chip-filter", type: "button", onclick: () => { c.group = null; renderCheckResults(); } }, "Clear filter", icon("x", "i xs")) : null,
+    ),
+  );
+  if (!list.length) {
+    host.appendChild(el("div", { class: "wl-empty" }, icon(c.view === "todo" && !c.q ? "checkCircle" : "search"), el("p", {}, c.view === "todo" && !c.q && c.payer === "all" ? "Nothing to fix: no claim in this batch matches a payer rule or change." : "No claims match these filters.")));
+    return;
+  }
+  const rows = [];
+  for (const x of list.slice(0, c.shown)) {
+    const key = x.id + x.file;
+    const open = c.open.has(key);
+    const worst = claimFindings(x).filter((f) => f.severity !== "info").sort((a, b) => "fix risk note".indexOf(a.severity) - "fix risk note".indexOf(b.severity));
+    const toggle = () => { if (c.open.has(key)) c.open.delete(key); else c.open.add(key); renderCheckTable(); host.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus(); };
+    rows.push(
+      el(
+        "tr",
+        { class: `ck-row${open ? " is-open" : ""}`, tabindex: 0, "data-key": key, "aria-expanded": open ? "true" : "false", onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
+        el("td", {}, checkStatusPill(x.status)),
+        el("td", {}, el("div", { class: "strong mono" }, x.id), el("div", { class: "sub" }, x.frequency === "7" ? "Replacement claim" : x.file)),
+        el("td", {}, x.payer, x.payer_id ? null : el("div", { class: "sub" }, "No history")),
+        el("td", {}, x.dos ? fmtDate(x.dos) : el("span", { class: "faint" }, "—")),
+        el("td", { class: "ck-codes" }, ...x.lines.slice(0, 4).map((l) => el("span", { class: `code-chip w-${lineWorst(l)}` }, lineLabel(l))), x.lines.length > 4 ? el("span", { class: "faint" }, ` +${x.lines.length - 4}`) : null),
+        el("td", { class: "num" }, fmtMoney(x.billed, { cents: true })),
+        el("td", { class: "num" }, x.at_risk >= 0.5 ? el("span", { class: "strong" }, fmtMoney(x.at_risk)) : el("span", { class: "faint" }, "—")),
+        el("td", { class: "wrap ck-why" }, worst.length ? worst[0].title.replace(/\.$/, "") : el("span", { class: "faint" }, "Nothing flagged"), worst.length > 1 ? el("span", { class: "faint" }, ` · +${worst.length - 1} more`) : null),
+        el("td", { class: "chev" }, icon("right", "i sm")),
+      ),
+    );
+    if (open) rows.push(el("tr", { class: "ck-detail-row" }, el("td", { colspan: 9 }, claimDetail(x))));
+  }
+  host.appendChild(
+    el(
+      "div",
+      { class: "table-x" },
+      el(
+        "table",
+        { class: "data-table wl-table ck-table" },
+        el("thead", {}, el("tr", {}, el("th", {}, "Verdict"), el("th", {}, "Claim"), el("th", {}, "Payer"), el("th", {}, "Service date"), el("th", {}, "Lines"), el("th", { class: "num" }, "Billed"), el("th", { class: "num" }, "At risk"), el("th", {}, "What was found"), el("th", { "aria-label": "Open" }))),
+        el("tbody", {}, ...rows),
+      ),
+    ),
+  );
+  if (list.length > c.shown) host.appendChild(el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { c.shown += 200; renderCheckTable(); } }, `Show more (${fmtInt(list.length - c.shown)} remaining)`)));
+}
+
+function claimDetail(x) {
+  const lineBlock = (l, i) =>
+    el(
+      "div",
+      { class: "ck-line" },
+      el(
+        "div",
+        { class: "l-head" },
+        el("span", { class: "l-n" }, String(i + 1)),
+        el("span", { class: `code-chip w-${lineWorst(l)}` }, lineLabel(l)),
+        el("span", { class: "muted" }, procedureLabel(l.code)),
+        el("span", { class: "l-money" }, `${fmtMoney(l.billed, { cents: true })} billed`, l.expected != null ? ` · expect ${fmtMoney(l.expected, { cents: true })}` : "", l.dos && l.dos !== x.dos ? ` · ${fmtDate(l.dos)}` : ""),
+      ),
+      l.findings.length ? el("div", { class: "l-findings" }, ...l.findings.map((f) => findingNode(f))) : el("p", { class: "l-ok" }, icon("check", "i xs"), "Nothing flagged on this line"),
+    );
+  return el(
+    "div",
+    { class: "ck-detail" },
+    x.findings.length ? el("div", { class: "l-findings claim-level" }, ...x.findings.map((f) => findingNode(f))) : null,
+    ...x.lines.map(lineBlock),
+  );
+}
+
+function procedureLabel(code) {
+  for (const p of state.report.payers) {
+    const hit = p.codes?.find((c) => c.code === code);
+    if (hit) return hit.label;
+  }
+  return state.report.worklist?.codes?.[code] || "";
+}
+
+function fixListText() {
+  const res = state.check.result;
+  const out = [`Claims to fix before sending · checked ${fmtDate(res.as_of, "long")}`, ""];
+  for (const x of res.claims.filter((c) => c.status !== "clear")) {
+    out.push(`${x.id} · ${x.payer}${x.dos ? ` · ${fmtDate(x.dos, "long")}` : ""} · ${CHECK_STATUS[x.status].label}${x.at_risk >= 0.5 ? `, ${fmtMoney(x.at_risk)} at risk` : ""}`);
+    const order = ["fix", "risk", "note"];
+    for (const f of claimFindings(x).filter((f) => f.severity !== "info").sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity))) {
+      out.push(`  ${f.line ? `${lineLabel(f.line)}: ` : ""}${f.title.replace(/\.$/, "")}.`);
+      if (f.action) out.push(`  Fix: ${f.action}`);
+    }
+    out.push("");
+  }
+  const s = res.summary;
+  out.push(`${fmtInt(s.fix + s.risk)} of ${plural(s.claims, "claim")} to fix, ${fmtMoney(s.at_risk)} of about ${fmtMoney(s.expected)} at risk.`);
+  return out.join("\n");
+}
+
+async function copyFixList() {
+  await copyText(fixListText());
+  toast("Fix list copied");
+}
+
+function exportCheck() {
+  const res = state.check.result;
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const head = ["verdict", "claim", "file", "payer", "payer_id", "date_of_service", "line", "code", "modifiers", "units", "billed", "expected", "at_risk", "finding_severity", "finding", "detail", "fix", "reason", "rule"];
+  const rows = [];
+  for (const x of res.claims) {
+    const base = [x.status, x.id, x.file, x.payer, x.payer_id || ""];
+    for (const f of x.findings) rows.push([...base, x.dos || "", "", "", "", "", x.billed.toFixed(2), x.expected?.toFixed(2) ?? "", x.at_risk.toFixed(2), f.severity, f.title, f.detail, f.action, f.carc || "", f.rule || ""]);
+    x.lines.forEach((l, i) => {
+      const lb = [...base, l.dos || "", i + 1, l.code, (l.mods || "").split(":").join(" "), l.units, l.billed.toFixed(2), l.expected?.toFixed(2) ?? "", l.at_risk.toFixed(2)];
+      if (!l.findings.length) rows.push([...lb, "", "", "", "", "", ""]);
+      for (const f of l.findings) rows.push([...lb, f.severity, f.title, f.detail, f.action, f.carc || "", f.rule || ""]);
+    });
+  }
+  const csv = [head, ...rows].map((row) => row.map(esc).join(",")).join("\n");
+  const a = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: `claim-check-${res.as_of}.csv` });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
+}
+
 /* =============================================================== palette */
 
 function openPalette() {
@@ -3152,6 +3804,7 @@ function openPalette() {
     { group: "Go to", icon: "activity", title: "Overview", sub: "Drifts, timeline and impact", run: () => go("#/") },
     { group: "Go to", icon: "table", title: "Worklist", sub: "Denied claims to work", run: () => go("#/worklist") },
     { group: "Go to", icon: "flask", title: "Rules", sub: "Why each payer denies, and the fix", run: () => go("#/rules") },
+    { group: "Go to", icon: "shield", title: "Check claims", sub: "Catch denials before you send", run: () => go("#/check") },
     { group: "Go to", icon: "grid", title: "Payers", sub: "Learned fingerprints", run: () => go("#/payers") },
     { group: "Go to", icon: "database", title: "Data & method", sub: "Files and how detection works", run: () => go("#/data") },
     { group: "Actions", icon: document.documentElement.dataset.theme === "light" ? "moon" : "sun", title: "Toggle theme", sub: "Switch between light and dark", run: toggleTheme },
@@ -3205,26 +3858,48 @@ function toast(text) {
 
 /* ================================================================ render */
 
+// On narrow screens the tabs scroll sideways, with the current one in view
+// and the clipped edges faded.
+function fitNav() {
+  const nav = document.querySelector(".nav");
+  if (!nav) return;
+  nav.classList.remove("scrolls");
+  const over = nav.scrollWidth > nav.clientWidth + 1;
+  nav.classList.toggle("scrolls", over);
+  if (!over) return;
+  const cur = nav.querySelector('[aria-current="page"]');
+  if (cur) nav.scrollLeft = Math.max(0, cur.offsetLeft - (nav.clientWidth - cur.offsetWidth) / 2);
+  const edges = () => {
+    nav.classList.toggle("at-start", nav.scrollLeft < 4);
+    nav.classList.toggle("at-end", nav.scrollLeft + nav.clientWidth > nav.scrollWidth - 4);
+  };
+  edges();
+  nav.onscroll = edges;
+}
+
 function render(opts = {}) {
   const y = window.scrollY;
   const route = parseRoute();
   overviewRefs = null;
   wlRefs = null;
   rulesRefs = null;
+  checkRefs = null;
   if (route.name !== "worklist" || !route.key) closeDrawer();
   app.textContent = "";
   app.appendChild(topbar(route));
   let page;
   if (route.name === "worklist") page = worklistPage(route);
   else if (route.name === "rules") page = rulesPage(route);
+  else if (route.name === "check") page = checkPage();
   else if (route.name === "payers") page = payersPage();
   else if (route.name === "payer") page = payerPage(route.id);
   else if (route.name === "data") page = dataPage();
   else page = overview(route);
   app.appendChild(page);
   app.appendChild(footer());
-  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
+  const titles = { overview: "Overview", worklist: "Worklist", rules: "Rules", check: "Check claims", payers: "Payers", payer: payerById(route.id)?.name || "Payer", data: "Data & method" };
   document.title = `${titles[route.name] || "Overview"} · Payer Drift`;
+  requestAnimationFrame(fitNav);
   if (opts.keepScroll) window.scrollTo(0, y);
   else if (!route.drift) window.scrollTo(0, 0);
   setTimeout(() => { state.animated = true; }, 1300);
@@ -3254,6 +3929,7 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => {
     if (overviewRefs && document.body.contains(overviewRefs.feed)) { timeline(overviewRefs.tlHost, filtered()); if (state.chartMode === "chart") renderDetail(true); }
     else if (parseRoute().name === "payer") render({ keepScroll: true });
+    fitNav();
   }, 160);
 });
 
@@ -3273,7 +3949,7 @@ window.addEventListener("keydown", (e) => {
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "j" || e.key === "k")) { e.preventDefault(); stepDenial(e.key === "j" ? 1 : -1); return; }
   }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".palette-backdrop, .modal-backdrop")) return;
-  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
+  if (e.key === "/") { const s = overviewRefs?.search || wlRefs?.search || rulesRefs?.search || checkRefs?.search; if (s) { e.preventDefault(); s.focus(); } }
   else if ((e.key === "j" || e.key === "k") && wlRefs && document.body.contains(wlRefs.page)) {
     const rows = [...wlRefs.tableHost.querySelectorAll("tbody tr")];
     const i = rows.indexOf(document.activeElement);

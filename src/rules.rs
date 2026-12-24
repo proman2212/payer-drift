@@ -67,7 +67,7 @@ pub struct Facts {
     pub lag: Option<i64>,
 }
 
-fn norm_mod(m: &str) -> String {
+pub fn norm_mod(m: &str) -> String {
     let m = m.trim().to_ascii_uppercase();
     match m.as_str() {
         "XE" | "XP" | "XS" | "XU" => "59".into(),

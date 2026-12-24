@@ -6,7 +6,7 @@
 
 *"Meridian Mutual began denying 97110 with CO-97 on March 3, 2026."*
 
-**[Live demo](https://proman2212.github.io/payer-drift/)** · [Denial worklist](#the-denial-worklist) · [Denial rules](#denial-rules) · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
+**[Live demo](https://proman2212.github.io/payer-drift/)** · [Denial worklist](#the-denial-worklist) · [Denial rules](#denial-rules) · [Claim check](#claim-check) · [Use your own data](#use-your-own-data) · [CSV template](examples/template.csv)
 
 [![CI](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/proman2212/payer-drift/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-2024_edition-b7410e)
@@ -24,7 +24,9 @@ Payer Drift reads the 835 ERA files you already receive (or a CSV export from yo
 
 It also turns every denial into work: a worklist that says why each claim was denied, which team usually fixes it, what it is likely worth, when the appeal window closes, and, once a later remittance arrives, whether the payer paid it.
 
-And it works out why each payer denies: *"Northwind Health denies 97110 with CO-151 when billed at 4 or more units"*, with the evidence, what the paid claims did differently and the fix, so the next claim goes out right.
+And it works out why each payer denies: *"Northwind Health denies 97110 with CO-151 when billed at 4 or more units"*, with the evidence, what the paid claims did differently and the fix.
+
+Then it checks the claims you're about to send against all of that, before they go out: which lines will be denied, why, how much payment that puts at risk, and the change that clears them.
 
 It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere. The same engine is also compiled to WebAssembly, so the [live demo](https://proman2212.github.io/payer-drift/) can read your own files inside the browser tab without uploading them.
 
@@ -104,6 +106,34 @@ Each rule card shows:
 
 <img src="docs/rules-light.webp" alt="One rule opened in light mode: Aurora Health Partners denies office visits with CO-97 when billed with 20610 without modifier 25, 89% denied against 0% with modifier 25, the fix, the method and the six most recent claims" width="100%">
 
+## Claim check
+
+<img src="docs/check-dark.webp" alt="Check claims page: drop an 837 or a claims CSV, or type one claim and get a live verdict. Here Northwind Health 97110 at 4 units is likely denied with CO-151, 78% of lines like it denied, with the fix" width="100%">
+
+Rules and drifts describe the past. The claim check uses them on the claims you haven't sent yet. Drop an **837P or 837I** from your billing system (or a CSV of claims, one row per service line), and every line is checked against what that payer's remittances taught:
+
+| Finding | When | Verdict |
+|---|---|---|
+| **Payer rule** | The line matches a mined rule: the code, the claim's other codes, modifiers present or missing, units | *Likely denied* when the rule denies at least half such lines, otherwise *At risk* |
+| **Recent change** | An active denial drift on that code (or payer-wide) not already explained by a rule | *Likely denied* or *At risk*, by the denial rate since the change |
+| **Already paid** | The payer already paid this claim number, and it is sent again as an original | *Likely denied* as a duplicate (CO-18): don't resend |
+| **Denied before** | The payer denied this claim number before; links to the denial in the worklist | Send the correction as a replacement (frequency 7) with the payer's claim number |
+| **Never billed** | A code the payer has never paid you for, or units above the most it has ever paid | *Review* |
+| **Unknown payer** | No remittances from that payer yet | *Review* |
+| **Good to know** | A fee cut or slower payment that won't deny the claim but changes what to expect | Shown, not counted |
+
+Each claim gets a verdict and an estimate of the payment at risk: the payer's recent paid amount per unit for each code, times the units, times the rule's denial rate. The demo's next batch, 23 claims dated the week after its last remittance, comes back with **6 likely denied, 1 at risk, 2 to review and 14 clear, with $602 of about $3,425 at risk**.
+
+- **What to fix first** lists each problem once across every claim it touches, worst first, with the fix and the dollars, so one change to a billing template clears several claims.
+- **Check one claim** is a form for a single claim: pick the payer, type the codes, modifiers and units, and the verdict updates as you type. Change 97110 ×4 to ×3 for Northwind and it turns *Clear*.
+- **Each claim opens** to its lines, with the evidence behind every finding, the fix, and links to the rule, the drift or the earlier denial.
+- *Copy fix list* gives the billing team a plain-text list to work through; *Export CSV* gives one row per finding.
+- In the terminal, `payer-drift check claims.837 --data ./remits` prints the same verdicts, and `--strict` exits with status 1 when any claim is likely denied or at risk, so a billing export can be checked before it is submitted.
+
+<img src="docs/check-light.webp" alt="Claim check results in light mode: 7 of 23 claims to fix before sending, $602 at risk, what to fix first grouped by cause, and a claim opened to show the Cobalt Life and Health prior authorization rule and its fix" width="100%">
+
+Only the payer, claim number, frequency code, dates and service lines are read from an 837. Patient and subscriber names, member IDs, addresses and diagnoses are skipped, and nothing is stored: the claims are checked and forgotten. Try it with [`examples/claims-sample.837`](examples/claims-sample.837) (the demo batch) or the claims CSV template, [`examples/claims-template.csv`](examples/claims-template.csv).
+
 ## Quick start
 
 You need [Rust](https://rustup.rs) 1.87 or newer.
@@ -131,13 +161,15 @@ Payer Drift reads two kinds of file, and you can mix them:
 | **835 / ERA files** from your clearinghouse or payer portals | Any of `.835 .edi .era .x12 .txt .dat`, one file or thousands, nested folders are fine |
 | **No 835s**, but your billing system can export payment detail | The **CSV template**: one row per service line ([`examples/template.csv`](examples/template.csv)) |
 
+Claims you are about to send (837s, or the [claims CSV template](examples/claims-template.csv)) aren't learned from: drop them on the **Check claims** page instead.
+
 <img src="docs/data-dark.webp" alt="Data page: drop 835s or a CSV, or choose a folder; the CSV template with download and a column guide; files are read in the browser and never uploaded" width="100%">
 
 There are three ways to load them:
 
 1. **In the browser, nothing installed.** Open the [live demo](https://proman2212.github.io/payer-drift/), go to **Data & method** and drop your files or a folder. The engine runs inside the tab as WebAssembly: the files are read on your device and never uploaded. Reload the page to clear them.
 2. **On your computer.** `cargo run --release -- serve --data ./remits` (a folder of 835s, a CSV, or both), or start with `--demo` and drop files on the Data page. They go only to the local server on `127.0.0.1`.
-3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, and `payer-drift rules --data payments.csv` the denial rules with their fixes.
+3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, `payer-drift rules --data payments.csv` the denial rules with their fixes, and `payer-drift check claims.837 --data payments.csv` checks claims before you send them.
 
 Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better. With less, the dashboard shows what it has read and says it is still learning rather than guessing.
 
@@ -181,6 +213,12 @@ payer-drift rules --data ./remits
 ```
 
 Prints each payer's denial rules with the evidence and the fix (`--json` too).
+
+```bash
+payer-drift check outgoing.837 --data ./remits --strict
+```
+
+Checks claims before you send them (837s or claims CSVs, several at once), lists the ones to fix, and with `--strict` exits with status 1 if any is likely denied or at risk.
 
 ```bash
 payer-drift export --data ./remits --out report.html
@@ -235,7 +273,7 @@ On the demo, the five planted rules are found with their exact conditions on eve
 
 Remittances contain PHI. Payer Drift is built to keep it where it is:
 
-- **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export.
+- **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export. In an 837 being checked, only the payer, claim number, dates and service lines are read: names, member IDs, addresses and diagnoses are skipped, and the claims aren't stored.
 - **Everything runs locally.** The server binds to `127.0.0.1` by default and warns if you bind anything else. There is no telemetry, no CDN and no external request: fonts, scripts and styles are compiled into the binary.
 - **Minimal storage.** Remittance data lives in memory for the life of the process. The only file it writes on its own is the worklist (statuses, assignees and notes, keyed by claim number) when you work denials on your own data; `--no-save` keeps that in the browser instead. Notes are whatever you type, so treat the file like your other billing records. Nothing else is written unless you ask for an `export`.
 - **The local server only answers its own page.** It refuses requests whose Host isn't `127.0.0.1`, `localhost` or `[::1]` (so a website can't reach it through DNS rebinding), and changes must come from the same origin as JSON.
@@ -250,6 +288,7 @@ Claim numbers and payer claim numbers do appear in the evidence tables, since th
 - **Drift detail**: the full explanation above, with *Acknowledge* (remembered in your browser), *Copy brief* for an email or ticket, and *CSV* of affected claims.
 - **Worklist**: every denial with its cause, team, deadline, likely recovery and outcome, and a panel to work it (above).
 - **Rules**: why each payer denies, with the evidence, the fix, payments at stake and links to the matching denials (above).
+- **Check claims**: drop an 837 or a claims CSV, or type one claim, and see which lines will be denied, why, the payment at risk and the fix (above).
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
 - **Payer profile**: learned normal against recent behavior for every procedure, weekly payments, adjustment reasons then and now, and the payer's denial rules.
 - **Data & method**: drop files or a whole folder, download the CSV template with its column guide, the files loaded with any reading notes, and the method in plain language.
@@ -262,19 +301,20 @@ Dark and light themes that follow your system (press `t` to switch), a command p
 payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835] [--worklist FILE | --no-save]
 payer-drift scan    [--data PATH ...] [--demo] [--json]
 payer-drift rules   [--data PATH ...] [--demo] [--json]   # why each payer denies, and the fix
+payer-drift check   [CLAIMS ...] [--data PATH ...] [--all] [--json] [--strict]  # claims to send, before you send them
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
-payer-drift demo    [--out demo-835] [--csv]  # write the synthetic practice as .835 files, or one CSV
+payer-drift demo    [--out demo-835] [--csv | --claims]  # the synthetic practice as .835 files or one CSV, or its next batch as an 837
 payer-drift convert --data PATH [--out remittance-lines.csv]  # 835s to the CSV template
-payer-drift template [--out payer-drift-template.csv]         # the blank template with example rows
+payer-drift template [--out payer-drift-template.csv] [--claims]  # the template with example rows (--claims: claims to check)
 ```
 
-`--data` takes files or folders, 835s and CSVs alike, and can be repeated.
+`--data` takes files or folders, 835s and CSVs alike, and can be repeated. `check` takes the claims to check as arguments (837P, 837I or claims CSVs); without any, it checks the demo practice's next batch.
 
 Without `--data`, commands use the synthetic demo practice.
 
 `serve` saves the worklist to `payer-drift-worklist.json` in the current folder once your own files are loaded. `--worklist FILE` saves somewhere else (for the demo too), and `--no-save` keeps it in the browser only.
 
-The server also exposes `GET /api/report` (the full report as JSON, worklist and rules included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
+The server also exposes `GET /api/report` (the full report as JSON, worklist and rules included), `POST /api/ingest?name=FILE` (raw 835 or CSV body), `POST /api/check` (claims to check, as JSON `[{"name": "FILE", "text": "..."}]`), `GET` and `POST /api/worklist` (saved statuses, assignees, notes and appeal windows; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
 
 ## Project layout
 
@@ -290,6 +330,8 @@ src/
   report.rs    Payer profiles, KPIs and the JSON report the UI renders
   worklist.rs  Denials to work: causes, outcomes from later remittances, recovery estimates
   rules.rs     Rule mining: why each payer denies, with evidence and the fix
+  claims.rs    Claims to send: 837P/837I and claims CSV reader, 837 writer for the demo
+  check.rs     Claim check: each line against rules, drifts, history and fee schedules
   workstate.rs Saved statuses, assignees, notes and appeal windows
   codes.rs     CARC, RARC and procedure descriptions, denial causes and the action playbooks
   synth.rs     Deterministic generator for the fictional demo practice
@@ -298,7 +340,7 @@ src/
 wasm/          The engine as a WebAssembly module for the browser (no JS glue, C ABI)
 ui/            Dashboard: vanilla JS and CSS, no build step, embedded at compile time
 tests/         End-to-end detection tests against the planted changes
-examples/      The CSV template and one sample 835 from the demo practice
+examples/      The CSV templates, one sample 835 and the demo's sample 837 batch
 scripts/       Static site build and a Node smoke test for the WebAssembly engine
 docs/          The live demo (index.html and engine.wasm) and screenshots
 ```
@@ -313,7 +355,7 @@ cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, and that rule mining finds the five planted payer rules with their exact conditions and nothing else.
+The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, that rule mining finds the five planted payer rules with their exact conditions and nothing else, and that the claim check flags every planted problem in the sample 837 batch (each rule, the duplicate, the resend, the new code and the unknown payer) and clears the corrected claim.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 

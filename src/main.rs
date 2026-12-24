@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use payer_drift::detect::{Config, Drift, fmt_money};
-use payer_drift::{assets, era, ingest, model::Dataset, report, server, synth};
+use payer_drift::detect::{Config, Drift, fmt_date, fmt_money};
+use payer_drift::{assets, check, era, ingest, model::Dataset, report, server, synth};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
     name = "payer-drift",
     version,
     about = "Learns each payer's normal behavior from 835 remittances and alerts when it changes.",
-    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
+    after_help = "Examples:\n  payer-drift serve --demo\n  payer-drift serve --data ./remits\n  payer-drift serve --data payments.csv\n  payer-drift scan --data ./remits\n  payer-drift rules --data ./remits\n  payer-drift check claims.837 --data ./remits\n  payer-drift template\n  payer-drift export --data ./remits --out report.html"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -67,6 +67,25 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Check claims before they are sent: every line against the payer
+    /// rules and recent changes learned from your remittances.
+    Check {
+        /// 837 files or claims CSVs to check. Without any, checks the demo
+        /// practice's sample batch.
+        #[arg(value_name = "CLAIMS")]
+        claims: Vec<PathBuf>,
+        #[command(flatten)]
+        source: Source,
+        /// List every claim, the clear ones too.
+        #[arg(long)]
+        all: bool,
+        /// Emit the results as JSON instead.
+        #[arg(long)]
+        json: bool,
+        /// Exit with status 1 when any claim is likely to be denied or at risk.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Write a single self-contained HTML report (no server needed).
     Export {
         #[command(flatten)]
@@ -83,6 +102,10 @@ enum Cmd {
         /// Write one CSV in the Payer Drift template instead of 835 files.
         #[arg(long)]
         csv: bool,
+        /// Write the practice's next batch of claims as an 837 instead, to
+        /// try `check` on.
+        #[arg(long, conflicts_with = "csv")]
+        claims: bool,
         #[arg(long, default_value_t = 835, hide = true)]
         seed: u64,
     },
@@ -98,8 +121,11 @@ enum Cmd {
     /// Write the blank CSV template, with example rows, to fill in
     Template {
         /// Output CSV file.
-        #[arg(short, long, default_value = "payer-drift-template.csv")]
-        out: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// The template for claims to check instead of remittances.
+        #[arg(long)]
+        claims: bool,
     },
 }
 
@@ -158,6 +184,124 @@ fn print_drift(p: &Paint, d: &Drift) {
     };
     println!("    {}  ·  onset {}  ·  {p_text}", d.impact_label, d.onset);
     println!();
+}
+
+fn print_check(res: &check::CheckReport, all: bool) {
+    let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let s = &res.summary;
+    let l = &res.learned;
+    println!();
+    println!(
+        "  {}  {} claim{} · {} lines · against {} rule{} and {} recent change{} learned from {} file{}",
+        p.c("1", "Claim check"),
+        s.claims,
+        if s.claims == 1 { "" } else { "s" },
+        s.lines,
+        l.rules,
+        if l.rules == 1 { "" } else { "s" },
+        l.changes,
+        if l.changes == 1 { "" } else { "s" },
+        l.files,
+        if l.files == 1 { "" } else { "s" },
+    );
+    let dated = if res.dated_from == "data_end" {
+        format!("dated {}, the end of the demo data", fmt_date(res.as_of))
+    } else {
+        format!("dated {}", fmt_date(res.as_of))
+    };
+    println!("  {}\n", p.c("2", &dated));
+    for f in &res.files {
+        for w in &f.warnings {
+            println!("  {} {}: {w}", p.c("33", "!"), f.name);
+        }
+    }
+    let shown = res
+        .claims
+        .iter()
+        .filter(|c| all || c.status != "clear")
+        .collect::<Vec<_>>();
+    for c in &shown {
+        let (color, label) = match c.status {
+            "fix" => ("31", "✕ LIKELY DENIED"),
+            "risk" => ("33", "▲ AT RISK"),
+            "review" => ("36", "● REVIEW"),
+            _ => ("32", "✓ CLEAR"),
+        };
+        let mut money = format!("{} billed", fmt_money(c.billed));
+        if c.at_risk >= 0.5 {
+            money.push_str(&format!(" · {} at risk", fmt_money(c.at_risk)));
+        }
+        println!(
+            "  {}  {}  {}  {}  {}",
+            p.c(&format!("1;{color}"), label),
+            p.c("1", &c.id),
+            c.payer,
+            c.dos.map(|d| d.to_string()).unwrap_or_default(),
+            p.c("2", &money)
+        );
+        let print_finding = |indent: &str, f: &check::Finding| {
+            let mark = match f.severity {
+                "fix" => p.c("31", "✕"),
+                "risk" => p.c("33", "▲"),
+                "note" => p.c("36", "●"),
+                _ => p.c("2", "·"),
+            };
+            println!("{indent}{mark} {}", f.title.trim_end_matches('.'));
+            if !f.detail.is_empty() {
+                println!("{indent}  {}", p.c("2", &f.detail));
+            }
+            if !f.action.is_empty() {
+                println!("{indent}  {} {}", p.c("32", "Fix:"), f.action);
+            }
+        };
+        for f in &c.findings {
+            print_finding("      ", f);
+        }
+        for ln in c.lines.iter().filter(|ln| !ln.findings.is_empty()) {
+            let mods = if ln.mods.is_empty() {
+                String::new()
+            } else {
+                format!("-{}", ln.mods.replace(':', "-"))
+            };
+            let units = if ln.units == 1.0 {
+                String::new()
+            } else {
+                format!(" ×{}", ln.units)
+            };
+            println!("      {}", p.c("1", &format!("{}{mods}{units}", ln.code)));
+            for f in &ln.findings {
+                print_finding("        ", f);
+            }
+        }
+        println!();
+    }
+    if shown.is_empty() && s.claims > 0 {
+        println!(
+            "  {} nothing to fix: every claim is clear.\n",
+            p.c("32", "✓")
+        );
+    }
+    println!(
+        "  {} likely denied · {} at risk · {} to review · {} clear",
+        p.c("31", &s.fix.to_string()),
+        p.c("33", &s.risk.to_string()),
+        p.c("36", &s.review.to_string()),
+        p.c("32", &s.clear.to_string()),
+    );
+    if s.expected > 0.0 {
+        println!(
+            "  {} of {} expected payment at risk.{}\n",
+            fmt_money(s.at_risk),
+            fmt_money(s.expected),
+            if !all && s.clear > 0 {
+                "  Add --all to list the clear claims."
+            } else {
+                ""
+            }
+        );
+    } else {
+        println!();
+    }
 }
 
 fn main() -> Result<()> {
@@ -289,6 +433,47 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Cmd::Check {
+            claims,
+            source,
+            all,
+            json,
+            strict,
+        } => {
+            let demo_batch = claims.is_empty();
+            if demo_batch && !(source.demo || source.data.is_empty()) {
+                anyhow::bail!("name the 837 files or claims CSVs to check");
+            }
+            let ds = load(&source)?;
+            let rep = report::build(&ds, &Config::default());
+            let learned = check::Learned::new(&ds, &rep);
+            let mut texts: Vec<(String, String)> = Vec::new();
+            if demo_batch {
+                texts.push(("demo-claims.837".into(), synth::demo_claims_837(&ds)));
+            }
+            for path in &claims {
+                let bytes =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into(),
+                );
+                texts.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            let files: Vec<(&str, &str)> = texts
+                .iter()
+                .map(|(n, t)| (n.as_str(), t.as_str()))
+                .collect();
+            let res = learned.check(&files, chrono::Local::now().date_naive());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print_check(&res, all);
+            }
+            if strict && res.summary.fix + res.summary.risk > 0 {
+                std::process::exit(1);
+            }
+        }
         Cmd::Export { source, out } => {
             let ds = load(&source)?;
             let rep = report::build(&ds, &Config::default());
@@ -298,8 +483,29 @@ fn main() -> Result<()> {
         }
         Cmd::Demo {
             out,
+            claims: true,
+            seed,
+            ..
+        } => {
+            let out = if out == Path::new("demo-835") {
+                PathBuf::from("demo-claims.837")
+            } else {
+                out
+            };
+            let ds = synth::demo_dataset(seed);
+            std::fs::write(&out, synth::demo_claims_837(&ds))?;
+            println!(
+                "wrote the demo practice's next {} claims to {}\n  check them with: payer-drift check {} --demo",
+                synth::demo_claims(&ds).len(),
+                out.display(),
+                out.display()
+            );
+        }
+        Cmd::Demo {
+            out,
             csv: true,
             seed,
+            ..
         } => {
             let out = if out == Path::new("demo-835") {
                 PathBuf::from("demo-practice.csv")
@@ -343,14 +549,29 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
-        Cmd::Template { out } => {
-            std::fs::write(&out, payer_drift::csv::TEMPLATE)?;
-            println!("wrote the CSV template to {}", out.display());
+        Cmd::Template { out, claims } => {
+            let (text, default, what) = if claims {
+                (
+                    payer_drift::claims::TEMPLATE,
+                    "claims-template.csv",
+                    "claims",
+                )
+            } else {
+                (
+                    payer_drift::csv::TEMPLATE,
+                    "payer-drift-template.csv",
+                    "remittance",
+                )
+            };
+            let out = out.unwrap_or_else(|| PathBuf::from(default));
+            std::fs::write(&out, text)?;
+            println!("wrote the {what} CSV template to {}", out.display());
         }
         Cmd::Demo {
             out,
             csv: false,
             seed,
+            ..
         } => {
             std::fs::create_dir_all(&out)?;
             let files = synth::generate(seed);

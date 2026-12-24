@@ -2,6 +2,7 @@
 //! It binds to loopback by default because remittances contain PHI.
 
 use crate::assets;
+use crate::check::Learned;
 use crate::detect::Config;
 use crate::ingest;
 use crate::model::Dataset;
@@ -23,6 +24,8 @@ use std::sync::{Arc, RwLock};
 pub struct Inner {
     pub ds: Dataset,
     pub report_json: Arc<String>,
+    /// What claims are checked against, kept from the last rebuild.
+    pub learned: Option<Arc<Learned>>,
     pub cfg: Config,
     pub seed: u64,
     pub work: WorkState,
@@ -46,6 +49,7 @@ pub type Shared = Arc<RwLock<Inner>>;
 pub fn rebuild(inner: &mut Inner) {
     let rep = report::build(&inner.ds, &inner.cfg);
     inner.report_json = Arc::new(serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into()));
+    inner.learned = Some(Arc::new(Learned::new(&inner.ds, &rep)));
 }
 
 fn with_headers(body: impl IntoResponse, ctype: &'static str, cache: &'static str) -> Response {
@@ -150,6 +154,32 @@ async fn load_demo(State(s): State<Shared>) -> Response {
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+#[derive(Deserialize)]
+struct ClaimFile {
+    name: String,
+    text: String,
+}
+
+/// Check claims about to be sent against what was learned. Nothing is kept.
+async fn check_claims(State(s): State<Shared>, Json(files): Json<Vec<ClaimFile>>) -> Response {
+    let learned = match s.read() {
+        Ok(g) => g.learned.clone(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(learned) = learned else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|f| (f.name.as_str(), f.text.as_str()))
+        .collect();
+    let res = learned.check(&files, chrono::Local::now().date_naive());
+    let mut out = Json(res).into_response();
+    out.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out
+}
+
 fn worklist_body(g: &Inner) -> serde_json::Value {
     match g.work_file() {
         Some(p) => serde_json::json!({
@@ -251,6 +281,7 @@ pub fn router(state: Shared, loopback: bool) -> Router {
         .route("/api/report", get(report_json))
         .route("/api/ingest", post(ingest_file))
         .route("/api/demo", post(load_demo))
+        .route("/api/check", post(check_claims))
         .route("/api/worklist", get(get_worklist).post(post_worklist))
         .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
@@ -274,6 +305,7 @@ pub async fn serve(
     let mut inner = Inner {
         ds,
         report_json: Arc::new(String::new()),
+        learned: None,
         cfg: Config::default(),
         seed,
         work,

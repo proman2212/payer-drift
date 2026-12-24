@@ -51,6 +51,9 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The demo practice's next batch of claims, for "Try the sample batch".
+pub const CLAIMS_SAMPLE: &str = include_str!("../examples/claims-sample.837");
+
 /// The page shell, with the CSV template and its column guide inlined so
 /// the dashboard can offer both without another request.
 pub fn shell() -> &'static str {
@@ -59,10 +62,12 @@ pub fn shell() -> &'static str {
             .unwrap_or_else(|_| "[]".into())
             .replace("</", "<\\/");
         let template = crate::csv::TEMPLATE.replace("</", "");
+        let claims_template = crate::claims::TEMPLATE.replace("</", "");
+        let sample = CLAIMS_SAMPLE.replace("</", "");
         INDEX_HTML.replace(
             "<!--pd:template-->",
             &format!(
-                "<script type=\"text/csv\" id=\"pd-template\">\n{template}</script>\n<script type=\"application/json\" id=\"pd-columns\">{columns}</script>"
+                "<script type=\"text/csv\" id=\"pd-template\">\n{template}</script>\n<script type=\"application/json\" id=\"pd-columns\">{columns}</script>\n<script type=\"text/csv\" id=\"pd-claims-template\">\n{claims_template}</script>\n<script type=\"text/plain\" id=\"pd-claims-sample\">\n{sample}</script>"
             ),
         )
     });

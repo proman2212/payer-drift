@@ -6,11 +6,11 @@
 //! name, identifier and patient here is invented.
 
 use crate::era::parse_835;
-use crate::model::Dataset;
+use crate::model::{Dataset, Line};
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 /// (group, CARC, optional RARC) for a planted or background denial.
@@ -843,4 +843,240 @@ pub fn demo_dataset(seed: u64) -> Dataset {
         }
     }
     ds
+}
+
+/// The demo practice's next batch of claims, dated the week after its last
+/// remittance, for the pre-submission check. Most are clean; some trip each
+/// payer rule, one resends a paid claim, one corrects a denial, one resends
+/// a denial unchanged, one bills a code a payer has never seen and one goes
+/// to a payer with no remittances yet.
+pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
+    use crate::claims::{ClaimIn, LineIn};
+    let line = |code: &str, mods: &[&str], units: f64, day: u32| LineIn {
+        code: code.into(),
+        mods: mods.iter().map(|m| m.to_string()).collect(),
+        units,
+        billed: (fee(code).0 * units * 100.0).round() / 100.0,
+        dos: Some(d(2026, 12, day)),
+    };
+    let payer_name = |id: &str| {
+        payers()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map_or("HARBOR POINT HEALTH", |p| p.name)
+            .to_string()
+    };
+    let mut seq = 30200;
+    let mut claim = |payer: &str, lines: Vec<LineIn>| {
+        seq += 1;
+        ClaimIn {
+            id: format!("NS26-{seq:06}"),
+            payer_name: payer_name(payer),
+            payer_id: payer.into(),
+            frequency: "1".into(),
+            original_ref: String::new(),
+            lines,
+        }
+    };
+    let mut out = vec![
+        claim(
+            "MRDN1",
+            vec![
+                line("97110", &["GP"], 2.0, 14),
+                line("97140", &["GP"], 1.0, 14),
+            ],
+        ),
+        claim(
+            "MRDN1",
+            vec![
+                line("97161", &["GP"], 1.0, 14),
+                line("97110", &["GP"], 1.0, 14),
+            ],
+        ),
+        claim(
+            "NWHLT",
+            vec![
+                line("97110", &["GP"], 4.0, 14),
+                line("97112", &["GP"], 1.0, 14),
+            ],
+        ),
+        claim(
+            "NWHLT",
+            vec![
+                line("97110", &["GP"], 3.0, 15),
+                line("97140", &["GP"], 1.0, 15),
+            ],
+        ),
+        claim(
+            "AURHP",
+            vec![
+                line("99213", &[], 1.0, 15),
+                line("20610", &["RT"], 1.0, 15),
+                line("J3301", &[], 4.0, 15),
+            ],
+        ),
+        claim(
+            "AURHP",
+            vec![
+                line("99213", &["25"], 1.0, 15),
+                line("20610", &["LT"], 1.0, 15),
+            ],
+        ),
+        claim("AURHP", vec![line("99214", &[], 1.0, 15)]),
+        claim(
+            "TDWMC",
+            vec![line("20610", &["RT"], 1.0, 15), line("J3301", &[], 4.0, 15)],
+        ),
+        claim("TDWMC", vec![line("97530", &["GP"], 2.0, 16)]),
+        claim("CBLT2", vec![line("73721", &["RT"], 1.0, 16)]),
+        claim(
+            "CBLT2",
+            vec![line("99204", &[], 1.0, 16), line("73562", &["RT"], 1.0, 16)],
+        ),
+        claim(
+            "SMMT7",
+            vec![line("99213", &[], 1.0, 16), line("73030", &["LT"], 1.0, 16)],
+        ),
+        claim(
+            "SMMT7",
+            vec![
+                line("97035", &["GP"], 1.0, 17),
+                line("97110", &["GP"], 2.0, 17),
+            ],
+        ),
+        claim("HRBR1", vec![line("99213", &[], 1.0, 17)]),
+        claim(
+            "MRDN1",
+            vec![
+                line("99214", &["25"], 1.0, 17),
+                line("20610", &["RT"], 1.0, 17),
+            ],
+        ),
+        claim(
+            "SMMT7",
+            vec![
+                line("97110", &["GP"], 2.0, 17),
+                line("97140", &["GP"], 1.0, 17),
+            ],
+        ),
+        claim("TDWMC", vec![line("99213", &[], 1.0, 17)]),
+        claim(
+            "CBLT2",
+            vec![
+                line("97161", &["GP"], 1.0, 17),
+                line("97110", &["GP"], 2.0, 17),
+            ],
+        ),
+        claim(
+            "NWHLT",
+            vec![line("99214", &[], 1.0, 17), line("73562", &["LT"], 1.0, 17)],
+        ),
+        claim(
+            "AURHP",
+            vec![
+                line("97110", &["GP"], 2.0, 17),
+                line("97140", &["GP"], 1.0, 17),
+            ],
+        ),
+    ];
+
+    // Claims from the history: each is the latest that fits and that no
+    // later remittance decided again.
+    let ranges = ds.claim_ranges();
+    let mut last_remit: HashMap<(u16, &str), NaiveDate> = HashMap::new();
+    for c in &ds.claims {
+        let e = last_remit
+            .entry((c.payer, c.pcn.as_str()))
+            .or_insert(c.remit);
+        *e = (*e).max(c.remit);
+    }
+    let pick = |payer: &str, fits: &dyn Fn(&[Line]) -> bool| -> Option<usize> {
+        let p = ds.payers.iter().position(|x| x.key == payer)? as u16;
+        (0..ds.claims.len())
+            .filter(|&i| {
+                let c = &ds.claims[i];
+                let (s0, s1) = ranges[i];
+                c.payer == p
+                    && last_remit.get(&(p, c.pcn.as_str())) == Some(&c.remit)
+                    && fits(&ds.lines[s0..s1])
+            })
+            .max_by_key(|&i| (ds.claims[i].remit, i))
+    };
+    let reason = |l: &Line, key: &str| {
+        l.adj
+            .iter()
+            .any(|(k, a)| *a > 0.0 && ds.carcs.name(*k) == key)
+    };
+    let copy = |i: usize, freq: &str, add59: bool| -> ClaimIn {
+        let c = &ds.claims[i];
+        let (s0, s1) = ranges[i];
+        ClaimIn {
+            id: c.pcn.clone(),
+            payer_name: payers()
+                .into_iter()
+                .find(|p| p.id == ds.payers[c.payer as usize].key)
+                .map_or_else(
+                    || ds.payers[c.payer as usize].name.to_uppercase(),
+                    |p| p.name.to_string(),
+                ),
+            payer_id: ds.payers[c.payer as usize].key.clone(),
+            frequency: freq.into(),
+            original_ref: if freq == "7" {
+                c.payer_claim_id.clone()
+            } else {
+                String::new()
+            },
+            lines: ds.lines[s0..s1]
+                .iter()
+                .map(|l| {
+                    let code = ds.codes.name(l.code).to_string();
+                    let mut mods: Vec<String> = l
+                        .modifiers
+                        .split(':')
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if add59 && code == "97110" && !mods.iter().any(|m| m == "59") {
+                        mods.push("59".into());
+                    }
+                    LineIn {
+                        code,
+                        mods,
+                        units: l.units,
+                        billed: l.charge,
+                        dos: l.dos,
+                    }
+                })
+                .collect(),
+        }
+    };
+    // Resent although Summit Shield already paid it.
+    if let Some(i) = pick("SMMT7", &|ls| {
+        ls.len() >= 2 && ls.iter().all(|l| l.paid > 0.0 && !l.denied)
+    }) {
+        out.insert(12, copy(i, "1", false));
+    }
+    // A Meridian bundling denial, corrected with modifier 59 and sent as a
+    // replacement.
+    if let Some(i) = pick("MRDN1", &|ls| {
+        ls.iter()
+            .any(|l| ds.codes.name(l.code) == "97110" && reason(l, "CO-97"))
+    }) {
+        out.insert(3, copy(i, "7", true));
+    }
+    // A Cobalt authorization denial resent unchanged.
+    if let Some(i) = pick("CBLT2", &|ls| ls.iter().any(|l| reason(l, "CO-197"))) {
+        out.push(copy(i, "1", false));
+    }
+    out
+}
+
+/// The demo batch as the 837 a billing system would send.
+pub fn demo_claims_837(ds: &Dataset) -> String {
+    crate::claims::to_837(
+        &demo_claims(ds),
+        "NORTHSTAR ORTHOPEDICS AND PT",
+        d(2026, 12, 18),
+        3021,
+    )
 }

@@ -282,7 +282,7 @@ pub const COLUMNS: &[Column] = &[
 ];
 
 /// Lowercase, with every run of other characters turned into one `_`.
-fn normalize_header(h: &str) -> String {
+pub(crate) fn normalize_header(h: &str) -> String {
     let mut out = String::new();
     for c in h.trim_start_matches('\u{feff}').trim().chars() {
         if c.is_ascii_alphanumeric() {
@@ -315,7 +315,7 @@ fn column_for(header: &str) -> Option<Col> {
     None
 }
 
-fn detect_delimiter(first_line: &str) -> char {
+pub(crate) fn detect_delimiter(first_line: &str) -> char {
     let mut best = (',', 0usize);
     for d in [',', ';', '\t', '|'] {
         let mut n = 0;
@@ -335,7 +335,7 @@ fn detect_delimiter(first_line: &str) -> char {
 }
 
 /// RFC 4180 records: quoted fields, doubled quotes, CRLF or LF.
-fn records(text: &str, delim: char) -> Vec<Vec<String>> {
+pub(crate) fn records(text: &str, delim: char) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();

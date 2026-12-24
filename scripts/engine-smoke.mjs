@@ -2,6 +2,10 @@
 // dashboard does, feed it files, and check the report it builds.
 //
 //   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N]
+//   node scripts/engine-smoke.mjs ENGINE.wasm --demo-claims CLAIMS.837
+//
+// With --demo-claims the engine loads the synthetic demo practice itself and
+// checks the claims against it, as the live demo's Check page does.
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -9,8 +13,10 @@ import { basename } from "node:path";
 const args = process.argv.slice(2);
 const expectAt = args.indexOf("--expect-drifts");
 const expected = expectAt >= 0 ? Number(args.splice(expectAt, 2)[1]) : null;
+const claimsAt = args.indexOf("--demo-claims");
+const demoClaims = claimsAt >= 0 ? args.splice(claimsAt, 2)[1] : null;
 const [wasmPath, ...files] = args;
-if (!wasmPath || !files.length) {
+if (!wasmPath || (!files.length && !demoClaims)) {
   console.error("usage: node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N]");
   process.exit(2);
 }
@@ -26,6 +32,28 @@ const put = (bytes) => {
   return p;
 };
 const enc = new TextEncoder();
+
+if (demoClaims) {
+  const t0 = performance.now();
+  const n = x.pd_demo();
+  const name = enc.encode(basename(demoClaims));
+  const data = readFileSync(demoClaims);
+  const np = put(name);
+  const dp = put(data);
+  x.pd_check_add(np, name.length, dp, data.length);
+  x.pd_free(np, name.length);
+  x.pd_free(dp, data.length);
+  const len = x.pd_check(Date.now() / 1000, -new Date().getTimezoneOffset());
+  const res = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+  const s = res.summary;
+  const ms = Math.round(performance.now() - t0);
+  console.log(`demo practice: ${n} files; ${s.claims} claims checked in ${ms} ms: ${s.fix} likely denied, ${s.risk} at risk, ${s.review} to review, ${s.clear} clear`);
+  for (const g of s.groups) console.log(`  ${g.severity.padEnd(5)} ${g.claims} × ${g.title}`);
+  const got = [s.claims, s.fix, s.risk, s.review, s.clear].join("/");
+  if (got !== "23/6/1/2/14") throw new Error(`expected 23/6/1/2/14 claims (all/fix/risk/review/clear), got ${got}`);
+  process.exit(0);
+}
+
 const kinds = { 0: "unreadable", 1: "835", 2: "csv" };
 const t0 = performance.now();
 for (const f of files) {
