@@ -137,6 +137,10 @@ pub struct Dataset {
     pub contract: Vec<crate::contract::Rate>,
     /// Claims sent, from 837s and claims CSVs.
     pub sent: Vec<SentClaim>,
+    /// 999 answers to the 837s sent, by transaction set.
+    pub batch_acks: Vec<crate::ack::BatchAck>,
+    /// 277CA (and 277) statuses of the claims sent.
+    pub acks: Vec<crate::ack::ClaimAck>,
     /// Files read so far, by a hash of their contents: the name each was
     /// first read under and what it was, so the same file added twice (a
     /// folder dropped again, a download saved twice) is read once.
@@ -406,6 +410,44 @@ impl Dataset {
         }
     }
 
+    /// Acknowledgments of claims sent: a 999, a 277CA or a 277.
+    pub fn add_acks(&mut self, name: &str, bytes: usize, mut a: crate::ack::AckFile) {
+        for w in &a.warnings {
+            self.warnings.push(format!("{name}: {w}"));
+        }
+        let file = self.files.len() as u32;
+        let rejected = a.batches.iter().filter(|b| b.rejected()).count()
+            + a.claims.iter().filter(|c| c.refused()).count();
+        self.files.push(FileInfo {
+            kind: "ack",
+            name: name.to_string(),
+            payer: match a.sources.len() {
+                0 => a.format.to_string(),
+                1 => a.sources[0].clone(),
+                n => format!("{n} senders"),
+            },
+            payment_date: a.latest(),
+            remittances: a.batches.len(),
+            claims: a.claims.len(),
+            lines: rejected,
+            paid: 0.0,
+            billed: 0.0,
+            bytes,
+            warnings: a.warnings.clone(),
+        });
+        if let Some(f) = self.files.last_mut() {
+            f.payer = format!("{} · {}", a.format, f.payer);
+        }
+        for b in &mut a.batches {
+            b.file = file;
+        }
+        for c in &mut a.claims {
+            c.file = file;
+        }
+        self.batch_acks.extend(a.batches);
+        self.acks.extend(a.claims);
+    }
+
     /// Line index range of each claim (lines are stored claim by claim).
     pub fn claim_ranges(&self) -> Vec<(usize, usize)> {
         let mut ranges = vec![(0usize, 0usize); self.claims.len()];
@@ -489,6 +531,8 @@ impl Dataset {
             // pass, so they aren't copied; nor is what was read, as nothing
             // more is added to this view.
             sent: Vec::new(),
+            batch_acks: Vec::new(),
+            acks: Vec::new(),
             seen: Default::default(),
         })
     }

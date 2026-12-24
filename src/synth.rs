@@ -145,27 +145,66 @@ pub mod planted {
     pub fn on_paper(pcn: &str) -> bool {
         super::mix(pcn, 0x9A9E).is_multiple_of(PAPER_EVERY)
     }
+    /// The clearinghouse's 999 rejects the whole batch sent on this day: the
+    /// billing system left the billing provider's NPI off it. Nobody sends
+    /// it again, so none of its claims is ever answered.
+    pub fn rejected_batch() -> NaiveDate {
+        d(2026, 12, 11)
+    }
+    /// From this day Meridian Mutual rejects claims sent with a patient's
+    /// old member ID (its 277CA: invalid subscriber member ID).
+    pub fn meridian_new_ids() -> NaiveDate {
+        d(2026, 11, 2)
+    }
+    /// One claim in this many to Meridian.
+    pub const MERIDIAN_ID_EVERY: u64 = 18;
+    /// The status Meridian rejects them with.
+    pub const MERIDIAN_ID_STATUS: &str = "A7:164:IL";
+    /// Whether Meridian rejects this claim. A claim the payer never answers,
+    /// or sent in the rejected batch, isn't.
+    pub fn id_rejected(payer: &str, pcn: &str, sent: NaiveDate) -> bool {
+        payer == "MRDN1"
+            && sent >= meridian_new_ids()
+            && sent != rejected_batch()
+            && !lost(payer, pcn, sent)
+            && super::mix(pcn, 0x1D5).is_multiple_of(MERIDIAN_ID_EVERY)
+    }
+    /// A rejected claim that is paid later was corrected and sent again
+    /// this many days after it was first sent. The others, rejected lately,
+    /// haven't been sent again.
+    pub const RESENT_AFTER: i64 = 2;
 }
 
-/// The practice's files: its remittances, one per payer and payment, and
-/// every claim it sent, in daily 837 batches in one file.
+/// The practice's files: its remittances, one per payer and payment, every
+/// claim it sent, in daily 837 batches in one file, and what came back for
+/// them: the clearinghouse's 999s and 277CAs, and the payers' 277CAs.
 pub struct Practice {
     pub remittances: Vec<SynthFile>,
     pub sent: SynthFile,
+    pub acks: Vec<SynthFile>,
 }
 
 /// The file of claims sent in the demo practice.
 pub const DEMO_SENT_FILE: &str = "northstar-claims-sent.837";
+/// Its acknowledgment files.
+pub const DEMO_999_FILE: &str = "northstar-999s.x12";
+pub const DEMO_277CA_HOUSE_FILE: &str = "northstar-277ca-clearinghouse.x12";
+pub const DEMO_277CA_PAYER_FILE: &str = "northstar-277ca-payers.x12";
 
 /// A claim as the practice sent it.
+#[derive(Clone)]
 struct SentDraft {
     payer: usize,
     pcn: String,
+    /// The payer's claim number, once it accepts the claim.
+    payer_claim_id: String,
     freq: &'static str,
     original_ref: String,
     sent: NaiveDate,
     dos: NaiveDate,
     lines: Vec<(&'static str, Vec<&'static str>, f64)>,
+    /// The status a payer rejects it with on its 277CA.
+    reject: Option<&'static str>,
 }
 
 impl SentDraft {
@@ -173,6 +212,7 @@ impl SentDraft {
         SentDraft {
             payer,
             pcn: d.pcn.clone(),
+            payer_claim_id: d.payer_claim_id.clone(),
             freq: "1",
             original_ref: String::new(),
             sent,
@@ -182,8 +222,33 @@ impl SentDraft {
                 .iter()
                 .map(|l| (l.code, l.mods.clone(), l.units))
                 .collect(),
+            reject: None,
         }
     }
+}
+
+/// A claim sent as an original: rejected by Meridian for an old member ID
+/// when planted, and then, if the payer answers it, sent again corrected.
+fn send_original(
+    sent: &mut Vec<SentDraft>,
+    spec: &PayerSpec,
+    pi: usize,
+    d: &ClaimDraft,
+    on: NaiveDate,
+    answered: bool,
+) {
+    let mut s = SentDraft::of(pi, d, on);
+    if planted::id_rejected(spec.id, &d.pcn, on) {
+        s.reject = Some(planted::MERIDIAN_ID_STATUS);
+        if answered {
+            let mut again = SentDraft::of(pi, d, on + Duration::days(planted::RESENT_AFTER));
+            if again.sent == planted::rejected_batch() {
+                again.sent += Duration::days(1);
+            }
+            sent.push(again);
+        }
+    }
+    sent.push(s);
 }
 
 fn payers() -> Vec<PayerSpec> {
@@ -537,15 +602,17 @@ pub fn practice(seed: u64) -> Practice {
             let sent_on = draft.received - Duration::days(1);
             if remit > last_remit {
                 // Not answered yet.
-                sent.push(SentDraft::of(pi, &draft, sent_on));
+                send_original(&mut sent, p, pi, &draft, sent_on, false);
                 continue;
             }
             // Adjudicated even when it is never answered, so the random
-            // stream (and every other claim) stays the same.
+            // stream (and every other claim) stays the same. A claim in the
+            // batch the clearinghouse rejected never reaches the payer.
             let adj = adjudicate(&mut r, &mut rr, p, draft, remit);
-            let lost = planted::lost(p.id, &adj.draft.pcn, sent_on);
+            let lost = planted::lost(p.id, &adj.draft.pcn, sent_on)
+                || sent_on == planted::rejected_batch();
             if lost || !planted::on_paper(&adj.draft.pcn) {
-                sent.push(SentDraft::of(pi, &adj.draft, sent_on));
+                send_original(&mut sent, p, pi, &adj.draft, sent_on, !lost);
             }
             if lost {
                 continue;
@@ -557,6 +624,7 @@ pub fn practice(seed: u64) -> Practice {
 
     work_denials(seed, &specs, &mut book, &mut sent, last_remit);
 
+    let (sent, acks) = write_sent(&specs, sent, last_remit);
     let mut files = Vec::new();
     let mut ctrl = 100_000u32;
     for ((pi, remit), claims) in book {
@@ -572,20 +640,30 @@ pub fn practice(seed: u64) -> Practice {
         remittances: files,
         sent: SynthFile {
             name: DEMO_SENT_FILE.into(),
-            content: write_sent(&specs, sent),
+            content: sent,
         },
+        acks,
     }
 }
 
-/// Every claim sent, as one 837P batch per day, in one file.
-fn write_sent(specs: &[PayerSpec], mut sent: Vec<SentDraft>) -> String {
+/// Every claim sent, as one 837P batch per day, in one file; and what came
+/// back for each batch: the clearinghouse's 999 and 277CA the same day, and
+/// each payer's 277CA the day after.
+fn write_sent(
+    specs: &[PayerSpec],
+    mut sent: Vec<SentDraft>,
+    last_remit: NaiveDate,
+) -> (String, Vec<SynthFile>) {
     sent.sort_by(|a, b| a.sent.cmp(&b.sent).then(a.pcn.cmp(&b.pcn)));
     let mut out = String::new();
+    let (mut a999, mut house, mut payer) = (String::new(), String::new(), String::new());
     let mut i = 0;
     let mut ctrl = 300_000u32;
+    let mut ack_ctrl = 900_000u32;
     while i < sent.len() {
         let day = sent[i].sent;
         let mut claims = Vec::new();
+        let mut drafts = Vec::new();
         while i < sent.len() && sent[i].sent == day {
             let c = &sent[i];
             let p = &specs[c.payer];
@@ -608,17 +686,233 @@ fn write_sent(specs: &[PayerSpec], mut sent: Vec<SentDraft>) -> String {
                     .collect(),
                 ..Default::default()
             });
+            drafts.push(c);
             i += 1;
         }
         ctrl += 1;
-        out.push_str(&crate::claims::to_837(
-            &claims,
-            "NORTHSTAR ORTHOPEDICS AND PT",
+        let mut text = crate::claims::to_837(&claims, "NORTHSTAR ORTHOPEDICS AND PT", day, ctrl);
+        let rejected = day == planted::rejected_batch();
+        if rejected {
+            // The billing provider went out without its NPI.
+            text = text.replace("*****XX*1999999984~", "~");
+        }
+        out.push_str(&text);
+        if day > last_remit {
+            continue;
+        }
+        ack_ctrl += 1;
+        a999.push_str(&write_999(day, ack_ctrl, ctrl, rejected));
+        if rejected {
+            continue;
+        }
+        // The clearinghouse passes every claim on to its payer.
+        let rows: Vec<AckRow> = drafts
+            .iter()
+            .zip(&claims)
+            .enumerate()
+            .map(|(n, (d, c))| AckRow {
+                pcn: &d.pcn,
+                dos: d.dos,
+                billed: c.billed(),
+                status: "A0:16:PR",
+                payer_claim_id: "",
+                trace: format!("DCH{}{:05}", day.format("%y%m%d"), n + 1),
+            })
+            .collect();
+        ack_ctrl += 1;
+        house.push_str(&write_277ca(
+            ("AY", "DEMO CLEARINGHOUSE", "46", "DEMOCH"),
             day,
+            ack_ctrl,
             ctrl,
+            &rows,
         ));
+        // Each payer accepts or rejects them the next day, except Aurora,
+        // which never acknowledges the batch it loses.
+        let on = day + Duration::days(1);
+        if on > last_remit {
+            continue;
+        }
+        for (pi, spec) in specs.iter().enumerate() {
+            if (spec.id, day) == planted::lost_batch() {
+                continue;
+            }
+            let rows: Vec<AckRow> = drafts
+                .iter()
+                .zip(&claims)
+                .filter(|(d, _)| d.payer == pi)
+                .map(|(d, c)| AckRow {
+                    pcn: &d.pcn,
+                    dos: d.dos,
+                    billed: c.billed(),
+                    status: d.reject.unwrap_or("A2:20"),
+                    payer_claim_id: if d.reject.is_some() {
+                        ""
+                    } else {
+                        &d.payer_claim_id
+                    },
+                    trace: String::new(),
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            ack_ctrl += 1;
+            payer.push_str(&write_277ca(
+                ("PR", &spec.name.to_uppercase(), "PI", spec.id),
+                on,
+                ack_ctrl,
+                ctrl,
+                &rows,
+            ));
+        }
     }
+    let acks = vec![
+        SynthFile {
+            name: DEMO_999_FILE.into(),
+            content: a999,
+        },
+        SynthFile {
+            name: DEMO_277CA_HOUSE_FILE.into(),
+            content: house,
+        },
+        SynthFile {
+            name: DEMO_277CA_PAYER_FILE.into(),
+            content: payer,
+        },
+    ];
+    (out, acks)
+}
+
+/// One claim on a 277CA.
+struct AckRow<'a> {
+    pcn: &'a str,
+    dos: NaiveDate,
+    billed: f64,
+    /// STC01: category, status and entity.
+    status: &'a str,
+    payer_claim_id: &'a str,
+    trace: String,
+}
+
+fn envelope(
+    sender: &str,
+    kind: &str,
+    version: &str,
+    day: NaiveDate,
+    ctrl: u32,
+    body: &[String],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "ISA*00*          *00*          *ZZ*{sender:<15}*ZZ*{:<15}*{}*1000*^*00501*{ctrl:09}*0*P*:~",
+        "NORTHSTARORTHO",
+        day.format("%y%m%d")
+    );
+    let _ = writeln!(
+        out,
+        "GS*{kind}*{sender}*NORTHSTARORTHO*{}*1000*{ctrl}*X*{version}~",
+        day.format("%Y%m%d")
+    );
+    let st = if kind == "FA" { "999" } else { "277" };
+    let _ = writeln!(out, "ST*{st}*0001*{version}~");
+    for s in body {
+        let _ = writeln!(out, "{s}~");
+    }
+    let _ = writeln!(out, "SE*{}*0001~", body.len() + 2);
+    let _ = writeln!(out, "GE*1*{ctrl}~");
+    let _ = writeln!(out, "IEA*1*{ctrl:09}~");
     out
+}
+
+/// The clearinghouse's 999 for the 837 with group control number `group`.
+fn write_999(day: NaiveDate, ctrl: u32, group: u32, rejected: bool) -> String {
+    let mut body = vec![
+        format!("AK1*HC*{group}*005010X222A1"),
+        "AK2*837*0001*005010X222A1".to_string(),
+    ];
+    if rejected {
+        // NM1*85 is the seventh segment of the 837: its NPI (NM109) and
+        // qualifier (NM108) are missing.
+        body.push("IK3*NM1*7*2010AA*8".into());
+        body.push("IK4*8*66*1".into());
+        body.push("IK4*9*67*1".into());
+        body.push("IK5*R*5".into());
+        body.push("AK9*R*1*1*0".into());
+    } else {
+        body.push("IK5*A".into());
+        body.push("AK9*A*1*1*1".into());
+    }
+    envelope("DEMOCH", "FA", "005010X231A1", day, ctrl, &body)
+}
+
+/// A 277CA from `source` (entity, name, ID qualifier, ID) for the claims of
+/// the 837 with control number `batch`.
+fn write_277ca(
+    source: (&str, &str, &str, &str),
+    day: NaiveDate,
+    ctrl: u32,
+    batch: u32,
+    rows: &[AckRow],
+) -> String {
+    let d8 = day.format("%Y%m%d");
+    let total: f64 = rows.iter().map(|r| r.billed).sum();
+    let ok: Vec<&AckRow> = rows
+        .iter()
+        .filter(|r| !r.status.starts_with("A7"))
+        .collect();
+    let mut body = vec![
+        format!("BHT*0085*08*{ctrl}*{d8}*1000*TH"),
+        "HL*1**20*1".to_string(),
+        format!(
+            "NM1*{}*2*{}*****{}*{}",
+            source.0, source.1, source.2, source.3
+        ),
+        format!("TRN*1*{ctrl}"),
+        format!("DTP*050*D8*{d8}"),
+        format!("DTP*009*D8*{d8}"),
+        "HL*2*1*21*1".to_string(),
+        "NM1*41*2*NORTHSTAR ORTHOPEDICS AND PT*****46*NSOPT".to_string(),
+        format!("TRN*2*{batch:09}"),
+        format!("STC*A1:19:PR*{d8}*WQ*{}", amount(total)),
+        format!("QTY*90*{}", ok.len()),
+    ];
+    if ok.len() < rows.len() {
+        body.push(format!("QTY*AA*{}", rows.len() - ok.len()));
+    }
+    body.push("HL*3*2*19*1".to_string());
+    body.push("NM1*85*2*NORTHSTAR ORTHOPEDICS AND PT*****XX*1999999984".to_string());
+    body.push("TRN*1*0".to_string());
+    for (n, r) in rows.iter().enumerate() {
+        let action = if r.status.starts_with("A7") {
+            "U"
+        } else {
+            "WQ"
+        };
+        body.push(format!("HL*{}*3*PT", n + 4));
+        body.push("NM1*QC*1*PATIENT*DEMO".to_string());
+        body.push(format!("TRN*2*{}", r.pcn));
+        body.push(format!(
+            "STC*{}*{d8}*{action}*{}",
+            r.status,
+            amount(r.billed)
+        ));
+        if !r.payer_claim_id.is_empty() {
+            body.push(format!("REF*1K*{}", r.payer_claim_id));
+        }
+        if !r.trace.is_empty() {
+            body.push(format!("REF*D9*{}", r.trace));
+        }
+        body.push(format!("DTP*472*D8*{}", r.dos.format("%Y%m%d")));
+    }
+    envelope(source.3, "HN", "005010X214", day, ctrl, &body)
+}
+
+fn amount(v: f64) -> String {
+    let s = format!("{v:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_string()
 }
 
 fn adjudicate(
@@ -905,8 +1199,12 @@ fn work_denials(
             let received = remit + Duration::days(r.range(3, 10));
             // The corrected claim: every line, the denied ones corrected. A
             // claim sent on paper is corrected on paper, and one not sent
-            // yet by the last remittance isn't on file.
-            let fixed_on = received - Duration::days(1);
+            // yet by the last remittance isn't on file. None goes in the
+            // batch the clearinghouse rejected.
+            let mut fixed_on = received - Duration::days(1);
+            if fixed_on == planted::rejected_batch() {
+                fixed_on += Duration::days(1);
+            }
             if !planted::on_paper(&c.draft.pcn) && fixed_on <= last_remit {
                 let mut fixed = SentDraft::of(pi, &c.draft, fixed_on);
                 fixed.freq = "7";
@@ -1105,6 +1403,12 @@ pub fn demo_dataset(seed: u64) -> Dataset {
     match crate::claims::parse_837(&f.content) {
         Ok(batch) => ds.add_sent(&f.name, f.content.len(), batch),
         Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
+    }
+    for f in practice.acks {
+        match crate::ack::parse(&f.content) {
+            Ok(a) => ds.add_acks(&f.name, f.content.len(), a),
+            Err(e) => ds.warnings.push(format!("{}: {e}", f.name)),
+        }
     }
     let text = demo_contract_csv();
     match crate::contract::parse(DEMO_CONTRACT_FILE, &text) {

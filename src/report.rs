@@ -72,8 +72,15 @@ pub struct FileRow {
     pub lines: usize,
     pub paid: f64,
     pub billed: f64,
+    /// For acknowledgments: the 837 transaction sets a 999 answers.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub batches: usize,
     pub bytes: usize,
     pub warnings: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -546,15 +553,18 @@ pub fn build_at(ds: &Dataset, cfg: &Config, now: chrono::DateTime<chrono::FixedO
             lines: f.lines,
             paid: f.paid,
             billed: f.billed,
+            batches: if f.kind == "ack" { f.remittances } else { 0 },
             bytes: f.bytes,
             warnings: f.warnings.len(),
         })
         .collect();
-    // Fee schedules first, then claims sent, then remittances newest first.
+    // Fee schedules first, then claims sent and their acknowledgments, then
+    // remittances newest first.
     let rank = |k: &str| match k {
         "contract" => 0,
         "sent" => 1,
-        _ => 2,
+        "ack" => 2,
+        _ => 3,
     };
     files.sort_by(|a, b| {
         rank(a.kind)

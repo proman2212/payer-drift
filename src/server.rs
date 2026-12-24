@@ -43,6 +43,7 @@ pub struct Inner {
 /// Said when only fee schedules are sent over the demo practice.
 pub const NEEDS_REMITTANCES: &str = "a fee schedule is compared with your own remittances: add it together with your 835s or remittance CSV";
 pub const NEEDS_REMITTANCES_SENT: &str = "claims sent are matched with the remittances that answer them: add them together with your 835s or remittance CSV";
+pub const NEEDS_REMITTANCES_ACKS: &str = "999 and 277CA acknowledgments are matched with the claims sent and the remittances that answer them: add them together with your 837s and 835s";
 
 impl Inner {
     fn work_file(&self) -> Option<&PathBuf> {
@@ -130,10 +131,10 @@ async fn ingest_file(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     false,
                     vec![
-                        if kind == ingest::Format::Sent {
-                            NEEDS_REMITTANCES_SENT
-                        } else {
-                            NEEDS_REMITTANCES
+                        match kind {
+                            ingest::Format::Sent => NEEDS_REMITTANCES_SENT,
+                            ingest::Format::Ack => NEEDS_REMITTANCES_ACKS,
+                            _ => NEEDS_REMITTANCES,
                         }
                         .to_string(),
                     ],

@@ -591,6 +591,122 @@ fn claims_sent_are_matched_and_every_planted_problem_found_on_every_seed() {
             .count();
         assert!(sent_that_day >= 3, "seed {seed}: {sent_that_day}");
         assert_eq!(b.claims, sent_that_day, "seed {seed}");
+        // The clearinghouse passed it on; Aurora never acknowledged it.
+        assert!(b.detail.contains("never acknowledged"), "{}", b.detail);
+        for c in m
+            .claims
+            .iter()
+            .filter(|c| c.pattern == Some(0) || c.batch == b.batch.clone().unwrap())
+        {
+            if c.payer_id == lost_payer && c.sent_on == Some(lost_day) {
+                let a = c.ack.as_ref().unwrap();
+                assert_eq!((a.stage, a.by_payer), ("received", false), "seed {seed}");
+            }
+        }
+
+        // The batch the clearinghouse rejected: every claim sent that day,
+        // with the 999's errors, and nothing on file with any payer.
+        let acks = m.acks.as_ref().expect("the demo has acknowledgments");
+        let day = planted::rejected_batch();
+        let in_batch: HashSet<&str> = ds
+            .sent
+            .iter()
+            .filter(|s| s.claim.submitted == Some(day))
+            .map(|s| s.claim.id.as_str())
+            .collect();
+        assert!(in_batch.len() >= 20, "seed {seed}: {}", in_batch.len());
+        let rb: Vec<_> = m
+            .patterns
+            .iter()
+            .filter(|p| p.kind == "batch_rejected")
+            .collect();
+        assert_eq!(rb.len(), 1, "seed {seed}");
+        assert_eq!(rb[0].since, Some(day));
+        assert_eq!(rb[0].claims, in_batch.len());
+        assert!(rb[0].detail.contains("NM108 and NM109"), "{}", rb[0].detail);
+        let batch_rows: HashSet<&str> = m
+            .claims
+            .iter()
+            .filter(|c| c.ack.as_ref().is_some_and(|a| a.stage == "batch_rejected"))
+            .map(|c| {
+                assert_eq!(c.status, "rejected");
+                assert!(c.answered_on.is_none());
+                c.id.as_str()
+            })
+            .collect();
+        assert_eq!(batch_rows, in_batch, "seed {seed}");
+        assert_eq!(acks.batch_rejected, in_batch.len());
+
+        // Meridian's member ID rejections: those not sent again are listed,
+        // with the reason; those sent again were answered as usual.
+        let mut subs: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for s in &ds.sent {
+            *subs.entry(s.claim.id.as_str()).or_default() += 1;
+        }
+        // Claims whose first submission Meridian rejected.
+        let mut first_sent: std::collections::HashMap<&str, chrono::NaiveDate> =
+            std::collections::HashMap::new();
+        for s in ds.sent.iter().filter(|s| !s.claim.is_replacement()) {
+            let d = first_sent
+                .entry(s.claim.id.as_str())
+                .or_insert(s.claim.submitted.unwrap());
+            *d = (*d).min(s.claim.submitted.unwrap());
+        }
+        let rejected_ids: HashSet<&str> = ds
+            .sent
+            .iter()
+            .filter(|s| {
+                !s.claim.is_replacement()
+                    && s.claim.submitted == first_sent.get(s.claim.id.as_str()).copied()
+                    && planted::id_rejected(
+                        &s.claim.payer_id,
+                        &s.claim.id,
+                        s.claim.submitted.unwrap(),
+                    )
+            })
+            .map(|s| s.claim.id.as_str())
+            .collect();
+        let open: HashSet<&str> = rejected_ids
+            .iter()
+            .copied()
+            .filter(|id| subs[id] == 1)
+            .collect();
+        let resent = rejected_ids.len() - open.len();
+        assert!(resent >= 5, "seed {seed}: {resent}");
+        assert_eq!(acks.resent, resent, "seed {seed}");
+        let listed: HashSet<&str> = m
+            .claims
+            .iter()
+            .filter(|c| {
+                c.status == "rejected" && c.ack.as_ref().is_some_and(|a| a.stage == "rejected")
+            })
+            .map(|c| {
+                let a = c.ack.as_ref().unwrap();
+                assert_eq!(a.codes, [planted::MERIDIAN_ID_STATUS]);
+                assert!(a.by_payer);
+                assert_eq!(c.payer_id, "MRDN1");
+                assert!(c.history.iter().any(|h| h.kind == "rejected"));
+                c.id.as_str()
+            })
+            .collect();
+        assert_eq!(listed, open, "seed {seed}");
+        assert_eq!(acks.rejected, in_batch.len() + open.len());
+        let rp: Vec<_> = m.patterns.iter().filter(|p| p.kind == "rejected").collect();
+        assert_eq!(rp.len(), usize::from(!open.is_empty()), "seed {seed}");
+        if let Some(p) = rp.first() {
+            assert_eq!(p.payer_id, "MRDN1");
+            assert_eq!(p.claims, open.len());
+            assert!(p.title.contains("member ID"), "{}", p.title);
+        }
+        // Every claim was acknowledged, and only the planted ones rejected
+        // the first time.
+        assert_eq!(acks.unacknowledged, 0, "seed {seed}");
+        assert!(m.claims.iter().all(|c| !c.issues.contains(&"no_ack")));
+        assert_eq!(
+            acks.claims - acks.accepted_first,
+            rejected_ids.len() + in_batch.len(),
+            "seed {seed}"
+        );
 
         // Overdue claims are exactly the planted lost claims old enough to be
         // overdue.
@@ -618,6 +734,24 @@ fn claims_sent_are_matched_and_every_planted_problem_found_on_every_seed() {
             .collect();
         assert_eq!(overdue, lost, "seed {seed}");
         assert_eq!(m.totals.overdue, lost.len());
+        // The payers accepted every one of them, except Aurora's lost batch.
+        for c in m.claims.iter().filter(|c| c.status == "overdue") {
+            let a = c.ack.as_ref().unwrap();
+            let in_lost_batch = c.payer_id == lost_payer && c.sent_on == Some(lost_day);
+            assert_eq!(
+                (a.stage, a.by_payer),
+                if in_lost_batch {
+                    ("received", false)
+                } else {
+                    ("accepted", true)
+                },
+                "seed {seed}: {}",
+                c.id
+            );
+            if !in_lost_batch {
+                assert!(!a.payer_claim_id.is_empty());
+            }
+        }
         assert!(
             m.patterns
                 .iter()
@@ -699,7 +833,8 @@ fn claims_sent_are_matched_and_every_planted_problem_found_on_every_seed() {
         // Nothing else.
         for p in &m.patterns {
             match p.kind {
-                "lost_batch" | "no_response" | "slow" => {}
+                "lost_batch" | "no_response" | "slow" | "batch_rejected" => {}
+                "rejected" => assert_eq!(p.payer_id, "MRDN1"),
                 "missing_lines" => assert_eq!(p.payer_id, "TDWMC"),
                 "recoded" => assert_eq!(p.payer_id, "CBLT2"),
                 k => panic!("seed {seed}: unexpected {k}: {}", p.title),
@@ -710,9 +845,13 @@ fn claims_sent_are_matched_and_every_planted_problem_found_on_every_seed() {
         assert!(m.unmatched.claims >= 10, "seed {seed}");
         assert!(m.unmatched.rows.iter().all(|r| planted::on_paper(&r.id)));
 
-        // Every claim sent is answered, waiting or overdue.
+        // Every claim sent is answered, waiting, overdue or rejected.
         let t = &m.totals;
-        assert_eq!(t.answered + t.waiting + t.overdue, t.sent, "seed {seed}");
+        assert_eq!(
+            t.answered + t.waiting + t.overdue + acks.rejected,
+            t.sent,
+            "seed {seed}"
+        );
         assert_eq!(t.paid + t.denied + t.partial, t.answered);
         assert_eq!(
             m.aging.iter().map(|a| a.claims).sum::<usize>(),

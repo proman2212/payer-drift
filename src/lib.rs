@@ -1,6 +1,7 @@
 //! Payer Drift learns each payer's normal remittance behavior from 835 files
 //! and flags the moment it changes.
 
+pub mod ack;
 pub mod analytics;
 pub mod assets;
 pub mod check;

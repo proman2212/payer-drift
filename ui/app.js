@@ -345,7 +345,7 @@ function topbar(route) {
         link("#/", "Overview", route.name === "overview", attention ? el("span", { class: "count", "aria-label": `${attention} need attention` }, String(attention)) : null),
         link("#/worklist", "Worklist", route.name === "worklist", toWork ? el("span", { class: "count neutral", "aria-label": `${toWork} denials to work` }, toWork > 999 ? `${Math.floor(toWork / 1000)}K` : String(toWork)) : null),
         link("#/underpaid", "Underpaid", route.name === "underpaid"),
-        link("#/claims", el("span", {}, "Claims", el("span", { class: "nav-long" }, " sent")), route.name === "claims", r.matching?.totals.overdue ? el("span", { class: "count", "aria-label": `${r.matching.totals.overdue} claims overdue` }, String(r.matching.totals.overdue)) : null),
+        link("#/claims", el("span", {}, "Claims", el("span", { class: "nav-long" }, " sent")), route.name === "claims", msToFollow(r.matching) ? el("span", { class: "count", "aria-label": `${msToFollow(r.matching)} claims rejected or overdue` }, String(msToFollow(r.matching))) : null),
         link("#/rules", "Rules", route.name === "rules"),
         link("#/check", el("span", {}, "Check", el("span", { class: "nav-long" }, " claims")), route.name === "check"),
         link("#/analytics", "Analytics", route.name === "analytics"),
@@ -1481,12 +1481,12 @@ function dataPage() {
 
   // Intake: drop zone and the two accepted formats.
   const progress = el("i", {});
-  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV, your fee schedule and the 837s you sent · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, canRead ? "835, ERA, EDI, TXT or CSV, your fee schedule, the 837s you sent and their 999s and 277CAs · as many files as you like" : "This copy of the dashboard can’t read files where it’s open now.");
   const ui = { status, progress, dz: null };
   const pick = (folder) => {
     const input = el("input", { type: "file", multiple: true, style: { display: "none" }, onchange: (e) => { addFiles([...e.target.files], ui, folder); input.remove(); } });
     if (folder) input.setAttribute("webkitdirectory", "");
-    else input.setAttribute("accept", ".835,.837,.edi,.era,.txt,.x12,.dat,.clm,.csv,.tsv,text/csv,text/plain");
+    else input.setAttribute("accept", ".835,.837,.999,.277,.ack,.edi,.era,.txt,.x12,.dat,.clm,.csv,.tsv,text/csv,text/plain");
     document.body.appendChild(input);
     input.click();
   };
@@ -1537,7 +1537,7 @@ function dataPage() {
       tile(
         "file",
         "Claims sent",
-        "The 837s you sent, or a claims CSV with the date each was sent. Added with your remittances, they show the claims a payer never answered and the lines it left off.",
+        "The 837s you sent, or a claims CSV with the date each was sent, and the 999s and 277CAs that came back. Added with your remittances, they show the claims rejected before a payer took them, the ones it never answered and the lines it left off.",
         el("div", { class: "btn-row" }, el("button", { class: "btn", type: "button", onclick: downloadClaimsTemplate }, icon("download", "i sm"), "Claims template"), el("a", { class: "btn ghost", href: "#/claims" }, "Claims sent", icon("arrowRight", "i sm"))),
       ),
       el("p", { class: "history-hint" }, icon("clock", "i xs"), "About 6 months of history gives a usable baseline; 12 months or more is better."),
@@ -1580,7 +1580,9 @@ function dataPage() {
 
   // Files learned from, and the method.
   const fileRows = r.files.slice(0, state.filesShown).map((f) =>
-    f.kind === "sent"
+    f.kind === "ack"
+      ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Acknowledgments")), el("td", {}, f.payer || "—"), el("td", {}, f.payment_date ? el("span", { title: "Latest acknowledgment" }, fmtDate(f.payment_date)) : el("span", { class: "faint" }, "—")), el("td", { class: "num" }, f.claims ? fmtInt(f.claims) : f.batches ? el("span", { title: "Batches acknowledged" }, plural(f.batches, "batch", "batches")) : "—"), el("td", { class: "num" }, f.lines ? el("span", { title: "Rejected" }, `${fmtInt(f.lines)} rejected`) : el("span", { class: "faint" }, "—")), el("td", { class: "num" }, el("a", { href: "#/claims" }, "Match")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
+      : f.kind === "sent"
       ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Claims sent")), el("td", {}, f.payer || "—"), el("td", {}, f.payment_date ? el("span", { title: "Last date sent" }, fmtDate(f.payment_date)) : el("span", { class: "faint" }, "—")), el("td", { class: "num" }, fmtInt(f.claims)), el("td", { class: "num" }, fmtInt(f.lines)), el("td", { class: "num" }, el("a", { href: "#/claims", title: `${fmtMoney(f.billed, { cents: true })} billed` }, "Match")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
       : f.kind === "contract"
       ? el("tr", {}, el("td", {}, el("span", { class: "mono file-name", title: f.name }, f.name), el("span", { class: "token kind-token" }, "Fee schedule")), el("td", {}, f.payer || "—"), el("td", {}, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, el("span", { class: "faint" }, "—")), el("td", { class: "num" }, plural(f.lines, "rate")), el("td", { class: "num" }, el("a", { href: "#/underpaid" }, "Compare")), el("td", {}, f.warnings ? el("span", { class: "badge medium" }, icon("alert"), String(f.warnings)) : el("span", { class: "faint" }, "OK")))
@@ -1626,7 +1628,7 @@ function dataPage() {
 
 /* ---------------------------------------------------------------- intake */
 
-const READABLE = /\.(835|837|edi|era|txt|x12|dat|clm|csv|tsv)$/i;
+const READABLE = /\.(835|837|999|277|ack|edi|era|txt|x12|dat|clm|csv|tsv)$/i;
 
 // Files from a drop, including the contents of dropped folders.
 async function dropped(dt, readable = READABLE) {
@@ -1652,7 +1654,7 @@ async function addFiles(files, ui, fromFolder) {
   files = files.filter((f) => !f.name.startsWith("."));
   if (fromFolder) files = files.filter((f) => READABLE.test(f.name) || !f.name.includes("."));
   if (!files.length) {
-    ui.status.textContent = fromFolder ? "No 835, 837 or CSV files in that folder." : "No files to read.";
+    ui.status.textContent = fromFolder ? "No 835, 837, 999, 277 or CSV files in that folder." : "No files to read.";
     return;
   }
   ui.dz.classList.add("busy");
@@ -1678,17 +1680,19 @@ function showContractAdded(report, contracts, sent = 0) {
   upCache = null;
   msCache = null;
   const rates = report.underpaid?.coverage.rates || 0;
-  const bits = [contracts ? `Fee schedule${contracts === 1 ? "" : "s"} added · ${plural(rates, "contracted rate")} now compared` : null, sent ? `${plural(report.matching?.totals.sent || 0, "claim")} sent, matched with your remittances` : null].filter(Boolean);
+  const rejected = report.matching?.acks?.rejected || 0;
+  const bits = [contracts ? `Fee schedule${contracts === 1 ? "" : "s"} added · ${plural(rates, "contracted rate")} now compared` : null, sent ? `${plural(report.matching?.totals.sent || 0, "claim")} sent, matched with your remittances${report.matching?.acks ? ` and acknowledgments${rejected ? ` · ${plural(rejected, "claim")} rejected` : ""}` : ""}` : null].filter(Boolean);
   toast(bits.join(" · "));
   const to = sent ? "claims" : "underpaid";
   if (parseRoute().name === to) render();
   else go(`#/${to}`);
 }
 
-const needsRemittances = (contracts, sent) => (sent && !contracts ? NEEDS_REMITTANCES_SENT : contracts && !sent ? NEEDS_REMITTANCES : "Fee schedules and claims sent are compared with your own remittances: add them together with your 835s or remittance CSV, or add those on the Data page first.");
+const NEEDS_REMITTANCES_ACKS = "999 and 277CA acknowledgments are matched with the claims sent and the remittances that answer them: add them together with your 837s and 835s, or add those on the Data page first.";
+const needsRemittances = (contracts, sent, ackOnly = false) => (sent && !contracts ? (ackOnly ? NEEDS_REMITTANCES_ACKS : NEEDS_REMITTANCES_SENT) : contracts && !sent ? NEEDS_REMITTANCES : "Fee schedules and claims sent are compared with your own remittances: add them together with your 835s or remittance CSV, or add those on the Data page first.");
 
 const unreadable = (files, failed, w) =>
-  `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s, a remittance CSV, a fee schedule or claims sent${w ? `: ${w}` : "."}`;
+  `Couldn’t read ${failed === 1 ? files[0].name : `these ${failed} files`} as 835s, a remittance CSV, a fee schedule, claims sent or acknowledgments${w ? `: ${w}` : "."}`;
 
 function showLearned(report, read, failed) {
   state.report = report;
@@ -1704,7 +1708,7 @@ function showLearned(report, read, failed) {
 }
 
 async function ingestServer(files, ui) {
-  let remits = 0, contracts = 0, sent = 0, failed = 0, lastWarning = "";
+  let remits = 0, contracts = 0, sent = 0, acks = 0, failed = 0, lastWarning = "";
   const own = !state.report.meta.synthetic;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
@@ -1715,6 +1719,7 @@ async function ingestServer(files, ui) {
       if (res.ok && body.ok) {
         if (body.format === "contract") contracts++;
         else if (body.format === "sent") sent++;
+        else if (body.format === "ack") { sent++; acks++; }
         else remits++;
       } else {
         failed++;
@@ -1729,7 +1734,8 @@ async function ingestServer(files, ui) {
   if (!own && !remits && (contracts || sent || /fee schedule|claims sent/.test(lastWarning))) {
     // The server holds fee schedules and claims sent over the demo until
     // remittances come.
-    ui.status.textContent = needsRemittances(contracts || /fee schedule/.test(lastWarning), sent || /claims sent/.test(lastWarning));
+    const ackOnly = sent ? acks === sent : /acknowledgments/.test(lastWarning);
+    ui.status.textContent = needsRemittances(contracts || /fee schedule/.test(lastWarning), sent || /claims sent/.test(lastWarning), ackOnly);
     return;
   }
   if (!remits && !contracts && !sent) {
@@ -1833,7 +1839,7 @@ async function ingestLocal(files, ui) {
     engineDemo = false;
   }
   const total = files.reduce((a, f) => a + f.size, 0) || 1;
-  let remits = 0, contracts = 0, sent = 0, failed = 0, done = 0;
+  let remits = 0, contracts = 0, sent = 0, acks = 0, failed = 0, done = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     ui.status.textContent = `Reading ${f.name} (${i + 1} of ${files.length})…`;
@@ -1841,6 +1847,7 @@ async function ingestLocal(files, ui) {
       const kind = eng.add(f.name, new Uint8Array(await f.arrayBuffer()));
       if (kind === 3) contracts++;
       else if (kind === 4) sent++;
+      else if (kind === 5) { sent++; acks++; }
       else if (kind) remits++;
       else failed++;
     } catch (err) {
@@ -1868,7 +1875,7 @@ async function ingestLocal(files, ui) {
   ui.progress.style.width = "100%";
   if (!remits && (!(contracts || sent) || !state.local)) {
     const w = report.warnings[report.warnings.length - 1];
-    ui.status.textContent = contracts || sent ? needsRemittances(contracts, sent) : unreadable(files, failed, w && w.replace(/^[^:]+:\s*/, ""));
+    ui.status.textContent = contracts || sent ? needsRemittances(contracts, sent, acks === sent) : unreadable(files, failed, w && w.replace(/^[^:]+:\s*/, ""));
     if (!state.local) {
       eng.reset();
       engineDemo = false;
@@ -4600,6 +4607,8 @@ let msRefs = null;
 let msCache = null;
 
 const MS_KIND = {
+  batch_rejected: { label: "Batch rejected (999)", icon: "octagon" },
+  rejected: { label: "Rejected (277CA)", icon: "ban" },
   lost_batch: { label: "Batch never answered", icon: "folder" },
   no_response: { label: "No answer", icon: "clock" },
   no_remittances: { label: "No remittances yet", icon: "info" },
@@ -4608,6 +4617,7 @@ const MS_KIND = {
   slow: { label: "Slower than usual", icon: "activity" },
 };
 const MS_STATUS = {
+  rejected: { label: "Rejected", icon: "octagon", cls: "st-bad" },
   overdue: { label: "Overdue", icon: "alert", cls: "st-bad" },
   waiting: { label: "Waiting", icon: "clock", cls: "st-wait" },
   paid: { label: "Paid", icon: "checkCircle", cls: "st-good" },
@@ -4615,6 +4625,8 @@ const MS_STATUS = {
   denied: { label: "Denied", icon: "ban", cls: "st-bad" },
 };
 const MS_ISSUE = {
+  rejected: "Not sent again",
+  no_ack: "Never acknowledged",
   no_response: "No answer in time",
   slow: "Past the payer’s old time",
   resubmitted: "Corrected claim",
@@ -4630,7 +4642,27 @@ const MS_LINE = {
   missing: { label: "No decision", cls: "st-bad", icon: "alert" },
   recoded: { label: "Paid as another code", cls: "st-work", icon: "copy" },
 };
-const MS_VIEWS = { overdue: "Overdue", issues: "Answered, not as sent", waiting: "Waiting", all: "All" };
+const MS_VIEWS = { rejected: "Rejected", overdue: "Overdue", issues: "Answered, not as sent", waiting: "Waiting", all: "All" };
+// A claim's way from being sent to being decided: what each step was, and
+// whether it went well.
+const MS_STEP = {
+  sent: { label: "Sent", cls: "st-wait", icon: "upload" },
+  resent: { label: "Sent again", cls: "st-wait", icon: "rotate" },
+  corrected: { label: "Corrected claim sent", cls: "st-wait", icon: "rotate" },
+  voided: { label: "Void sent", cls: "st-wait", icon: "x" },
+  batch_accepted: { label: "Batch accepted · 999", cls: "st-good", icon: "check" },
+  batch_rejected: { label: "Batch rejected · 999", cls: "st-bad", icon: "octagon" },
+  received: { label: "Received · 277CA", cls: "st-wait", icon: "arrowRight" },
+  accepted: { label: "Accepted · 277CA", cls: "st-good", icon: "checkCircle" },
+  rejected: { label: "Rejected · 277CA", cls: "st-bad", icon: "ban" },
+  not_found: { label: "Not found · 277CA", cls: "st-bad", icon: "search" },
+  error: { label: "No answer possible · 277CA", cls: "st-bad", icon: "alert" },
+  paid: { label: "Paid", cls: "st-good", icon: "dollar" },
+  denied: { label: "Denied", cls: "st-bad", icon: "ban" },
+  partial: { label: "Partly decided", cls: "st-work", icon: "alert" },
+  reversed: { label: "Payment reversed", cls: "st-work", icon: "rotate" },
+};
+const msRejected = (c) => c.status === "rejected";
 const NEEDS_REMITTANCES_SENT = "Claims sent are matched with the remittances that answer them: add them together with your 835s or remittance CSV, or add those on the Data page first.";
 
 const matching = () => state.report.matching || null;
@@ -4638,7 +4670,7 @@ const msUrl = (p) => `#/claims/${encodeURIComponent(p.id)}`;
 const msPayerName = (id) => matching()?.payers.find((p) => p.payer_id === id)?.payer || payerName(id);
 const filingDays = (payerId) => Number(work.data.settings.payer_filing?.[payerId]) || Number(work.data.settings.filing_days) || 90;
 const filingDeadline = (c) => (c.dos ? toMs(c.dos) + filingDays(c.payer_id) * DAY : null);
-const msAnswered = (c) => c.status !== "waiting" && c.status !== "overdue";
+const msAnswered = (c) => c.status !== "waiting" && c.status !== "overdue" && c.status !== "rejected";
 const lineName = (l) => l.code + (l.mods ? `-${l.mods.replace(/:/g, "-")}` : "");
 
 function msRows() {
@@ -4649,7 +4681,7 @@ function msRows() {
   const now = wlAsOf();
   const rows = m.claims.map((c) => {
     const due = filingDeadline(c);
-    return { c, due, left: due == null || msAnswered(c) ? null : Math.round((due - now) / DAY), view: c.status === "overdue" ? "overdue" : c.status === "waiting" ? "waiting" : "issues" };
+    return { c, due, left: due == null || msAnswered(c) ? null : Math.round((due - now) / DAY), view: c.status === "rejected" ? "rejected" : c.status === "overdue" ? "overdue" : c.status === "waiting" ? "waiting" : "issues" };
   });
   msCache = { m, key, rows };
   return rows;
@@ -4657,7 +4689,7 @@ function msRows() {
 
 function msDefaultView() {
   const rows = msRows();
-  return ["overdue", "issues", "waiting"].find((v) => rows.some((r) => r.view === v)) || "all";
+  return ["rejected", "overdue", "issues", "waiting"].find((v) => rows.some((r) => r.view === v)) || "all";
 }
 
 function claimsPage(route) {
@@ -4674,8 +4706,8 @@ function claimsPage(route) {
         {},
         el("span", { class: "eyebrow" }, icon("file", "i sm"), "Claims sent"),
         el("h1", {}, "Every claim, ", el("em", {}, "answered"), "."),
-        el("p", {}, "The claims you sent (837s or a claims CSV) are matched with the remittances that answer them. Payer Drift learns how long each payer takes to answer and flags what it hasn’t: claims past their time, batches that never arrived, lines left off a remittance and lines paid under another code."),
-        m?.ready ? el("p", { class: "source-line" }, icon("file", "i sm"), `${plural(t.sent, "claim")} sent ${fmtDate(m.first_sent, "long")} to ${fmtDate(m.last_sent, "long")} · matched with remittances through ${fmtDate(m.as_of, "long")}`) : null,
+        el("p", {}, "The claims you sent (837s or a claims CSV) are matched with the 999 and 277CA acknowledgments that say where each one got to, and with the remittances that answer them. Payer Drift learns how long each payer takes to answer and flags what it hasn’t: batches and claims rejected before a payer took them, claims past their time, batches that never arrived, lines left off a remittance and lines paid under another code."),
+        m?.ready ? el("p", { class: "source-line" }, icon("file", "i sm"), `${plural(t.sent, "claim")} sent ${fmtDate(m.first_sent, "long")} to ${fmtDate(m.last_sent, "long")} · ${m.acks ? `acknowledged through ${fmtDate(m.acks.last, "long")} · ` : ""}matched with remittances through ${fmtDate(m.as_of, "long")}`) : null,
       ),
       head,
     ),
@@ -4713,10 +4745,22 @@ function claimsPage(route) {
   const tile = (label, ic, value, small, sub) =>
     el("div", { class: "card kpi" }, el("div", { class: "k-label" }, label, icon(ic, "i sm")), el("div", { class: "k-row" }, el("div", { class: "k-value" }, value, small ? el("small", {}, small) : null)), el("div", { class: "k-delta" }, sub));
   const lineIssues = t.missing_lines + t.recoded_lines;
+  const a = m.acks;
   page.appendChild(
     el(
       "section",
-      { class: "kpis", "aria-label": "Claim matching figures" },
+      { class: `kpis${a ? " ms-kpis-5" : ""}`, "aria-label": "Claim matching figures" },
+      a
+        ? tile(
+            "Rejected",
+            "octagon",
+            fmtMoney(a.rejected_billed),
+            null,
+            a.rejected
+              ? `${plural(a.rejected, "claim")} not sent again · ${fmtPct(a.claims ? a.accepted_first / a.claims : 0, 1)} accepted the first time`
+              : `Every rejection was sent again · ${fmtPct(a.claims ? a.accepted_first / a.claims : 0, 1)} accepted the first time`,
+          )
+        : null,
       tile("Overdue", "alert", fmtMoney(t.overdue_billed), null, t.overdue ? `${plural(t.overdue, "claim")} past the payer’s usual time` : "Every claim is inside its payer’s time"),
       tile("Waiting", "clock", fmtMoney(t.waiting_billed), null, `${plural(t.waiting, "claim")} not answered yet, still on time`),
       tile("Answered", "checkCircle", fmtPct(rate, 1), null, `${fmtInt(t.answered)} of ${fmtInt(t.sent)}${t.median_days != null ? ` · median ${plural(Math.round(t.median_days), "day")}` : ""}`),
@@ -4766,7 +4810,7 @@ function renderMsPatterns() {
 function msCard(p, i) {
   const kind = MS_KIND[p.kind] || MS_KIND.no_response;
   const drift = p.drift ? driftById(p.drift) : null;
-  const unanswered = ["lost_batch", "no_response", "no_remittances", "slow"].includes(p.kind);
+  const unanswered = ["batch_rejected", "rejected", "lost_batch", "no_response", "no_remittances", "slow"].includes(p.kind);
   const rows = msRows().filter((r) => r.c.pattern === i);
   const now = wlAsOf();
   const oldestDue = rows.reduce((a, r) => (r.due != null && (a == null || r.due < a) ? r.due : a), null);
@@ -4794,14 +4838,17 @@ function msCard(p, i) {
     );
   } else if (p.kind === "lost_batch" || (unanswered && rows.length)) {
     const shown = rows.slice(0, 5);
+    // What the 999 found wrong, segment by segment.
+    const errs = p.kind === "batch_rejected" ? rows[0]?.c.history.find((h) => h.kind === "batch_rejected")?.errors || [] : [];
     evidence = el(
       "div",
       { class: "ms-claims-mini" },
+      errs.length ? el("div", { class: "ms-errs", role: "list", "aria-label": "Errors in the 999" }, ...errs.map((e) => el("div", { class: "ms-err", role: "listitem" }, icon("octagon", "i xs"), el("span", { class: "mono" }, e)))) : null,
       ...shown.map((r) => el("div", { class: "ms-mini-row" }, el("span", { class: "mono strong" }, r.c.id), el("span", { class: "muted" }, r.c.dos ? `service ${fmtDate(r.c.dos)}` : ""), el("span", { class: "muted" }, r.c.sent_on ? `sent ${fmtDate(r.c.sent_on)}` : ""), el("span", { class: "num" }, fmtMoney(r.c.billed, { cents: true })))),
       rows.length > shown.length ? el("p", { class: "up-ev-more faint" }, `+ ${plural(rows.length - shown.length, "more claim")}`) : null,
     );
   }
-  const moneyLabel = p.kind === "recoded" ? "allowed less than billed codes" : p.kind === "missing_lines" ? "billed with no decision" : p.kind === "slow" ? "billed, paid later than before" : "billed, never answered";
+  const moneyLabel = p.kind === "recoded" ? "allowed less than billed codes" : p.kind === "missing_lines" ? "billed with no decision" : p.kind === "slow" ? "billed, paid later than before" : p.kind === "batch_rejected" || p.kind === "rejected" ? "billed, not on file with the payer" : "billed, never answered";
   return el(
     "article",
     { class: `card rule up-card ms-card sev-${sev}`, "data-id": p.id, id: `claims-${p.id.replace(/[^A-Za-z0-9]+/g, "-")}` },
@@ -4811,7 +4858,7 @@ function msCard(p, i) {
       el(
         "div",
         { class: "rule-top" },
-        payerById(p.payer_id) ? el("a", { class: "rt-payer", href: `#/payer/${encodeURIComponent(p.payer_id)}` }, icon("building", "i xs"), p.payer) : el("span", { class: "rt-payer" }, icon("building", "i xs"), p.payer),
+        p.payer_id && payerById(p.payer_id) ? el("a", { class: "rt-payer", href: `#/payer/${encodeURIComponent(p.payer_id)}` }, icon("building", "i xs"), p.payer) : el("span", { class: "rt-payer" }, icon(p.payer_id ? "building" : "database", "i xs"), p.payer),
         el("span", { class: "faint" }, "·"),
         el("span", { class: "up-cause" }, icon(kind.icon, "i xs"), kind.label),
         p.severity === "info" ? null : el("span", { class: `badge ${sev}` }, icon(SEV[sev].icon), p.severity === "high" ? "Act now" : "Follow up"),
@@ -4851,7 +4898,9 @@ function msCard(p, i) {
 function msCallList(p, rows) {
   const lines = rows.map((r) => {
     const c = r.c;
-    const bits = [c.id, c.dos ? `service ${c.dos}` : null, c.sent_on ? `sent ${c.sent_on}` : null, `billed ${cents(c.billed)}`, c.payer_claim_id ? `your claim ${c.payer_claim_id}` : null];
+    const ack = c.ack;
+    const payerNo = c.payer_claim_id || ack?.payer_claim_id;
+    const bits = [c.id, c.dos ? `service ${c.dos}` : null, c.sent_on ? `sent ${c.sent_on}` : null, `billed ${cents(c.billed)}`, payerNo ? `your claim ${payerNo}` : null, ack && !msAnswered(c) ? `${ack.by}: ${ack.text}${ack.on ? ` (${ack.on})` : ""}${ack.trace ? `, trace ${ack.trace}` : ""}` : null];
     const odd = c.lines.filter((l) => l.status === "missing" || l.status === "recoded").map((l) => (l.paid_as ? `${lineName(l)} paid as ${l.paid_as}` : `${lineName(l)} has no decision`));
     return `- ${bits.filter(Boolean).join(" · ")}${odd.length ? ` · ${odd.join(", ")}` : ""}`;
   });
@@ -4893,7 +4942,8 @@ function msAgingCard(m) {
 }
 
 function msPayersCard(m) {
-  const head = ["Payer", "Sent", "Answered", "Median days", "Overdue after", "Waiting", "Overdue"];
+  const acks = !!m.acks;
+  const head = ["Payer", "Sent", "Answered", "Median days", "Overdue after", "Waiting", "Overdue", ...(acks ? ["Rejected"] : [])];
   const rows = m.payers.map((p) => {
     const slowed = p.slowed ? driftById(p.slowed.drift) : null;
     const basis = p.basis === "sent" ? "" : p.basis === "service" ? " from service" : "";
@@ -4907,6 +4957,7 @@ function msPayersCard(m) {
       el("td", { class: "num" }, el("span", { title: p.basis === "default" ? "No answers to learn from yet" : `Learned from ${plural(p.learned_from, "answer")}; corrected claims ${p.corrected_after} days` }, `${p.overdue_after} days`)),
       el("td", { class: "num" }, p.waiting ? el("div", {}, fmtMoney(p.waiting_billed), el("div", { class: "sub" }, fmtInt(p.waiting))) : el("span", { class: "faint" }, "—")),
       el("td", { class: "num" }, p.overdue ? el("div", { class: "strong" }, fmtMoney(p.overdue_billed), el("div", { class: "sub" }, fmtInt(p.overdue))) : el("span", { class: "faint" }, "—")),
+      acks ? el("td", { class: "num" }, p.rejected ? el("div", { class: "strong" }, fmtMoney(p.rejected_billed), el("div", { class: "sub" }, fmtInt(p.rejected))) : el("span", { class: "faint" }, "—")) : null,
     );
   });
   return el(
@@ -4925,7 +4976,8 @@ function msFiltered(except) {
     if (f.payer !== "all" && r.c.payer_id !== f.payer) return false;
     if (f.pattern != null && r.c.pattern !== f.pattern) return false;
     if (q) {
-      const hay = `${r.c.id} ${r.c.payer_claim_id || ""} ${r.c.payer} ${r.c.batch} ${r.c.lines.map((l) => `${l.code} ${l.mods || ""}`).join(" ")}`.toLowerCase();
+      const ack = r.c.ack;
+      const hay = `${r.c.id} ${r.c.payer_claim_id || ""} ${r.c.payer} ${r.c.batch} ${r.c.lines.map((l) => `${l.code} ${l.mods || ""}`).join(" ")}${ack ? ` ${ack.payer_claim_id || ""} ${ack.trace || ""} ${(ack.codes || []).join(" ")} ${ack.text}` : ""}`.toLowerCase();
       if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
     }
     return true;
@@ -4937,17 +4989,19 @@ function buildMsToolbar() {
   const f = state.ms;
   const base = msFiltered("view");
   const counts = { all: base.length };
-  for (const k of ["overdue", "issues", "waiting"]) counts[k] = base.filter((r) => r.view === k).length;
+  for (const k of ["rejected", "overdue", "issues", "waiting"]) counts[k] = base.filter((r) => r.view === k).length;
+  // Rejections come from acknowledgments: without them the tab is empty.
+  const views = Object.entries(MS_VIEWS).filter(([k]) => k !== "rejected" || matching().acks || counts.rejected);
   const redo = () => { f.shown = 50; host.textContent = ""; buildMsToolbar(); renderMsTable(); };
   const seg = el(
     "div",
     { class: "seg wl-seg", role: "group", "aria-label": "Claims by status" },
-    ...Object.entries(MS_VIEWS).map(([k, label]) => el("button", { type: "button", "aria-pressed": f.view === k ? "true" : "false", onclick: () => { f.view = k; redo(); } }, label, el("span", { class: "n" }, fmtInt(counts[k])))),
+    ...views.map(([k, label]) => el("button", { type: "button", "aria-pressed": f.view === k ? "true" : "false", onclick: () => { f.view = k; redo(); } }, label, el("span", { class: "n" }, fmtInt(counts[k])))),
   );
   const payers = [...new Set(msRows().map((r) => r.c.payer_id))];
   const sel = el("select", { class: "select", "aria-label": "Filter by payer", onchange: (e) => { f.payer = e.target.value; redo(); } }, el("option", { value: "all" }, "All payers"), ...payers.map((id) => el("option", { value: id }, msPayerName(id))));
   sel.value = f.payer;
-  const search = el("input", { class: "search-input", type: "search", placeholder: "Claim, batch, code…", "aria-label": "Search claims sent", value: f.q, oninput: (e) => { f.q = e.target.value; f.shown = 50; renderMsTable(); } });
+  const search = el("input", { class: "search-input", type: "search", placeholder: matching().acks ? "Claim, batch, code, status…" : "Claim, batch, code…", "aria-label": "Search claims sent", value: f.q, oninput: (e) => { f.q = e.target.value; f.shown = 50; renderMsTable(); } });
   const pat = f.pattern != null ? matching().patterns[f.pattern] : null;
   host.append(
     ...[
@@ -4963,6 +5017,21 @@ function buildMsToolbar() {
 function msStatusPill(c) {
   const s = MS_STATUS[c.status] || MS_STATUS.waiting;
   return el("span", { class: `pill ${s.cls}` }, icon(s.icon, "i xs"), s.label);
+}
+
+// Where an unanswered claim got to, from its latest acknowledgment.
+function msAckLine(c) {
+  const a = c.ack;
+  if (!a || msAnswered(c)) return null;
+  const step = MS_STEP[a.stage] || MS_STEP.received;
+  const when = a.on ? fmtDate(a.on) : "";
+  const text =
+    a.stage === "accepted" ? `Accepted by ${a.by_payer ? "the payer" : a.by} ${when}`
+    : a.stage === "received" ? `${a.by_payer ? "Received by the payer" : `Only ${a.by} has it`} · ${when}`
+    : a.stage === "batch_accepted" ? `Batch accepted ${when}, no 277CA`
+    : a.stage === "batch_rejected" ? `Batch rejected by ${a.by} ${when}`
+    : `${a.by_payer ? "Payer" : a.by}: ${a.text}`;
+  return el("div", { class: `ms-ack ${step.cls}`, title: `${a.by}${a.on ? `, ${fmtDate(a.on, "long")}` : ""}: ${a.text}${a.codes?.length ? ` (${a.codes.join(", ")})` : ""}` }, icon(step.icon, "i xs"), el("span", {}, text));
 }
 
 function msFilingCell(r) {
@@ -4981,7 +5050,7 @@ function renderMsTable() {
   const pat = f.pattern != null ? matching().patterns[f.pattern] : null;
   const billed = sumOf(list, (r) => r.c.billed);
   const n = list.length;
-  const title = { overdue: plural(n, "overdue claim"), waiting: `${plural(n, "claim")} waiting`, issues: `${plural(n, "claim")} answered, not as sent` }[f.view] || plural(n, "claim");
+  const title = { rejected: `${plural(n, "claim")} rejected, not sent again`, overdue: plural(n, "overdue claim"), waiting: `${plural(n, "claim")} waiting`, issues: `${plural(n, "claim")} answered, not as sent` }[f.view] || plural(n, "claim");
   host.appendChild(
     el(
       "div",
@@ -4990,13 +5059,13 @@ function renderMsTable() {
         "div",
         {},
         el("h3", { class: "card-title" }, title),
-        el("p", { class: "card-sub" }, list.length ? `${fmtMoney(billed)} billed${pat ? ` · ${pat.title}` : ""}. Oldest first; open a claim to see each line and what the payer did with it.` : "Open a claim to see each line and what the payer did with it."),
+        el("p", { class: "card-sub" }, list.length ? `${fmtMoney(billed)} billed${pat ? ` · ${pat.title}` : ""}. Oldest first; open a claim to see its way from sending to a decision, and each line.` : "Open a claim to see its way from sending to a decision, and each line."),
       ),
       list.length ? el("button", { class: "btn sm", type: "button", onclick: () => exportClaims(f.pattern, list) }, icon("download", "i sm"), "Export these") : null,
     ),
   );
   if (!list.length) {
-    host.appendChild(el("div", { class: "wl-empty" }, icon(f.q ? "search" : "checkCircle"), el("p", {}, f.q || f.payer !== "all" ? "No claims match these filters." : f.view === "overdue" ? "No claim is past its payer’s usual time." : "No claims here.")));
+    host.appendChild(el("div", { class: "wl-empty" }, icon(f.q ? "search" : "checkCircle"), el("p", {}, f.q || f.payer !== "all" ? "No claims match these filters." : f.view === "overdue" ? "No claim is past its payer’s usual time." : f.view === "rejected" ? "Every rejected claim was sent again." : "No claims here.")));
     return;
   }
   const out = [];
@@ -5006,17 +5075,19 @@ function renderMsTable() {
     const toggle = () => { if (f.open.has(c.key)) f.open.delete(c.key); else f.open.add(c.key); renderMsTable(); host.querySelector(`[data-key="${CSS.escape(c.key)}"]`)?.focus(); };
     const waitCell = msAnswered(c)
       ? el("div", {}, el("div", {}, `Answered ${fmtDate(c.answered_on)}`), el("div", { class: "sub" }, `${plural(c.days, "day")} after sending`))
+      : msRejected(c)
+      ? el("div", { class: "strong" }, el("div", {}, `${plural(c.days, "day")} since`), el("div", { class: "sub" }, c.ack?.on ? `rejected ${fmtDate(c.ack.on)}` : "rejected"))
       : el("div", { class: c.status === "overdue" ? "strong" : null }, el("div", {}, `${plural(c.days, "day")}${c.dated_by_service ? " since service" : ""}`), c.expected_by ? el("div", { class: "sub" }, `${c.status === "overdue" ? "expected by" : "expect by"} ${fmtDate(c.expected_by)}`) : null);
     out.push(
       el(
         "tr",
         { class: `ck-row${open ? " is-open" : ""}`, tabindex: 0, "data-key": c.key, "aria-expanded": open ? "true" : "false", onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
-        el("td", {}, el("div", { class: "strong mono" }, c.id), c.payer_claim_id ? el("div", { class: "sub mono" }, c.payer_claim_id) : c.submissions > 1 ? el("div", { class: "sub" }, `${c.submissions} submissions`) : null),
+        el("td", {}, el("div", { class: "strong mono" }, c.id), c.payer_claim_id || c.ack?.payer_claim_id ? el("div", { class: "sub mono" }, c.payer_claim_id || c.ack.payer_claim_id) : c.submissions > 1 ? el("div", { class: "sub" }, `${c.submissions} submissions`) : null),
         el("td", {}, c.payer),
         el("td", {}, c.dos ? fmtDate(c.dos) : el("span", { class: "faint" }, "—")),
         el("td", {}, c.sent_on ? el("div", {}, fmtDate(c.sent_on), el("div", { class: "sub mono" }, c.batch)) : el("span", { class: "faint" }, "—")),
         el("td", { class: "num" }, cents(c.billed)),
-        el("td", {}, msStatusPill(c), c.issues.filter((x) => x !== "no_response").length ? el("div", { class: "ms-issues" }, ...c.issues.filter((x) => x !== "no_response").map((x) => el("span", { class: "token" }, MS_ISSUE[x] || x))) : null),
+        el("td", {}, msStatusPill(c), msAckLine(c), c.issues.filter((x) => x !== "no_response" && x !== "rejected").length ? el("div", { class: "ms-issues" }, ...c.issues.filter((x) => x !== "no_response" && x !== "rejected").map((x) => el("span", { class: "token" }, MS_ISSUE[x] || x))) : null),
         el("td", {}, waitCell),
         el("td", {}, msFilingCell(r)),
         el("td", { class: "chev" }, icon("right", "i sm")),
@@ -5039,7 +5110,8 @@ function renderMsTable() {
   if (list.length > f.shown) host.appendChild(el("div", { class: "more-row" }, el("button", { class: "btn", type: "button", onclick: () => { f.shown += 200; renderMsTable(); } }, `Show more (${fmtInt(list.length - f.shown)} remaining)`)));
 }
 
-function msLineWhy(l) {
+function msLineWhy(l, c) {
+  if (c && msRejected(c) && l.status === "waiting") return c.ack?.stage === "batch_rejected" ? "Never reached the payer: the clearinghouse rejected the whole batch." : "Not decided: the claim was rejected before the payer took it in.";
   if (l.status === "recoded") return `Billed ${l.code}; the payer decided it as ${l.paid_as}${l.reported ? " and said so on the remittance (SVC06)" : " (a line of the same day, not reported as a recode)"}. Allowed ${cents(l.allowed || 0)}${l.expected != null ? `, where ${l.code} would have been allowed ${cents(l.expected)}` : ""}.`;
   if (l.status === "missing") return "No remittance has a decision on this line, paid or denied, though the rest of the claim was decided.";
   if (l.status === "denied") return l.reason ? `Denied: ${l.reason}.` : "Denied.";
@@ -5057,13 +5129,14 @@ function msClaimDetail(r) {
     { class: "ms-facts" },
     fact("Sent", c.sent_on ? fmtDate(c.sent_on, "long") : "Date not in the file (counted from the date of service)"),
     fact("Batch", el("span", { class: "mono" }, `${c.batch} · ${c.file}`)),
-    c.submissions > 1 ? fact("Submissions", `${c.submissions}: the latest corrects the first`) : null,
-    msAnswered(c) ? fact("Answered", `${fmtDate(c.answered_on, "long")}${c.answered_by ? ` by ${c.answered_by}` : ""}`) : fact("Expected by", c.expected_by ? fmtDate(c.expected_by, "long") : null),
-    c.payer_claim_id ? fact("Payer’s claim number", el("span", { class: "mono" }, c.payer_claim_id)) : null,
+    c.submissions > 1 ? fact("Submissions", c.history.some((h) => h.kind === "resent") ? `${c.submissions}: sent again after a rejection` : `${c.submissions}: the latest corrects the first`) : null,
+    msAnswered(c) ? fact("Answered", `${fmtDate(c.answered_on, "long")}${c.answered_by ? ` by ${c.answered_by}` : ""}`) : msRejected(c) ? fact("Rejected", `${c.ack?.on ? fmtDate(c.ack.on, "long") : "—"}${c.ack?.by ? ` by ${c.ack.by}` : ""}`) : fact("Expected by", c.expected_by ? fmtDate(c.expected_by, "long") : null),
+    c.payer_claim_id || c.ack?.payer_claim_id ? fact("Payer’s claim number", el("span", { class: "mono" }, c.payer_claim_id || c.ack.payer_claim_id)) : null,
+    c.ack?.trace ? fact("Clearinghouse trace", el("span", { class: "mono" }, c.ack.trace)) : null,
     !msAnswered(c) && r.due != null ? fact("Filing limit", `${fmtDate(isoDay(r.due), "long")} (${filingDays(c.payer_id)} days from service)`) : null,
   );
   const lineBlock = (l, i) => {
-    const s = MS_LINE[l.status] || MS_LINE.waiting;
+    const s = msRejected(c) && l.status === "waiting" ? { label: "Not on file", cls: "st-bad", icon: "octagon" } : MS_LINE[l.status] || MS_LINE.waiting;
     return el(
       "div",
       { class: "ck-line ms-line" },
@@ -5076,10 +5149,55 @@ function msClaimDetail(r) {
         el("span", { class: `pill ${s.cls}` }, icon(s.icon, "i xs"), l.status === "recoded" ? `Paid as ${l.paid_as}` : s.label),
         el("span", { class: "l-money" }, `${fmtInt(l.units)} unit${l.units === 1 ? "" : "s"} · billed ${cents(l.billed)}${l.paid != null ? ` · paid ${cents(l.paid)}` : ""}`),
       ),
-      el("p", { class: "up-why" }, icon(s.icon, "i xs"), el("span", {}, msLineWhy(l))),
+      el("p", { class: "up-why" }, icon(s.icon, "i xs"), el("span", {}, msLineWhy(l, c))),
     );
   };
-  return el("div", { class: "ck-detail ms-detail" }, facts, ...c.lines.map(lineBlock), p ? el("p", { class: "ms-pat-link" }, el("a", { href: msUrl(p) }, p.title.replace(/\.$/, ""), " →")) : null);
+  return el("div", { class: "ck-detail ms-detail" }, facts, msJourney(c), ...c.lines.map(lineBlock), p ? el("p", { class: "ms-pat-link" }, el("a", { href: msUrl(p) }, p.title.replace(/\.$/, ""), " →")) : null);
+}
+
+const msRefTitle = (h) => (h.kind.startsWith("batch") ? "999 group and set control numbers" : h.kind === "received" ? "Clearinghouse trace number" : ["accepted", "paid", "denied", "partial", "reversed"].includes(h.kind) ? "Payer’s claim number" : "Reference");
+
+// Every step of the claim: each submission, what the clearinghouse and the
+// payer acknowledged, and the remittance that answered it.
+function msJourney(c) {
+  const steps = c.history || [];
+  if (steps.length < 2 && !steps.some((h) => MS_STEP[h.kind]?.cls !== "st-wait")) return null;
+  const now = wlAsOf();
+  const open = !msAnswered(c);
+  return el(
+    "div",
+    { class: "ms-journey" },
+    el("h5", {}, "Its way so far"),
+    el(
+      "ol",
+      { class: "ms-steps" },
+      ...steps.map((h) => {
+        const s = MS_STEP[h.kind] || MS_STEP.sent;
+        return el(
+          "li",
+          { class: `ms-step ${s.cls}` },
+          el("span", { class: "ms-dot", "aria-hidden": "true" }, icon(s.icon, "i xs")),
+          el("time", { class: "ms-when", datetime: h.on || "" }, h.on ? fmtDate(h.on) : "—"),
+          el(
+            "div",
+            { class: "ms-what" },
+            el("div", { class: "ms-step-head" }, el("b", {}, s.label), h.by ? el("span", { class: "muted" }, h.by) : null, ...(h.codes || []).map((k) => el("span", { class: "token mono" }, k)), h.reference && !(h.text || "").includes(h.reference) ? el("span", { class: "faint mono ms-ref", title: msRefTitle(h) }, h.reference) : null),
+            h.text && h.text !== s.label ? el("p", {}, h.text) : null,
+            h.errors?.length ? el("ul", { class: "ms-step-errs" }, ...h.errors.map((e) => el("li", { class: "mono" }, e))) : null,
+          ),
+        );
+      }),
+      open
+        ? el(
+            "li",
+            { class: "ms-step ms-step-now" },
+            el("span", { class: "ms-dot", "aria-hidden": "true" }, icon(msRejected(c) ? "octagon" : "clock", "i xs")),
+            el("time", { class: "ms-when", datetime: isoDay(now) }, "Now"),
+            el("div", { class: "ms-what" }, el("div", { class: "ms-step-head" }, el("b", {}, msRejected(c) ? "Not on file with the payer" : c.status === "overdue" ? "Overdue" : "Waiting")), el("p", {}, msRejected(c) ? "Correct it and send it as a new claim." : c.expected_by ? `${c.status === "overdue" ? "Expected" : "Expect an answer"} by ${fmtDate(c.expected_by, "long")}.` : "No answer yet.")),
+          )
+        : null,
+    ),
+  );
 }
 
 function msUnmatchedCard(m) {
@@ -5124,11 +5242,11 @@ function buildMsIntake() {
   const canRead = server || state.engine !== "missing";
   const demo = r.meta.synthetic;
   const progress = el("i", {});
-  const status = el("p", { class: "dz-status", "aria-live": "polite" }, !canRead ? "This copy of the dashboard can’t read files where it’s open now." : demo ? "The demo practice’s claims sent are loaded. Drop yours with your remittances." : "837 files or a claims CSV with the date each claim was sent");
+  const status = el("p", { class: "dz-status", "aria-live": "polite" }, !canRead ? "This copy of the dashboard can’t read files where it’s open now." : demo ? "The demo practice’s claims sent are loaded. Drop yours with your remittances." : "837 files or a claims CSV with the date each claim was sent, and the 999s and 277CAs that came back");
   const ui = { status, progress, dz: null };
   const take = (files) => addFiles(files, ui, false);
   const pick = () => {
-    const input = el("input", { type: "file", multiple: true, accept: ".837,.edi,.x12,.txt,.dat,.clm,.csv,.tsv,.835,.era,text/csv,text/plain", style: { display: "none" }, onchange: (e) => { take([...e.target.files]); input.remove(); } });
+    const input = el("input", { type: "file", multiple: true, accept: ".837,.999,.277,.ack,.edi,.x12,.txt,.dat,.clm,.csv,.tsv,.835,.era,text/csv,text/plain", style: { display: "none" }, onchange: (e) => { take([...e.target.files]); input.remove(); } });
     document.body.appendChild(input);
     input.click();
   };
@@ -5156,7 +5274,7 @@ function buildMsIntake() {
       "div",
       { class: "up-cols" },
       el("h4", {}, "What is read"),
-      el("p", { class: "muted" }, "From 837P files, the batches your clearinghouse accepted. A claims CSV works too: the claim check’s template, with a column for the date each claim was sent (submitted, sent or bill date)."),
+      el("p", { class: "muted" }, "From 837P files, the batches you sent. A claims CSV works too: the claim check’s template, with a column for the date each claim was sent (submitted, sent or bill date). Add the 999s and 277CAs your clearinghouse and payers sent back to see which claims were rejected before a payer took them, and where a missing claim stopped."),
       el(
         "div",
         { class: "table-x" },
@@ -5173,6 +5291,8 @@ function buildMsIntake() {
             row("Batch", "BHT03, else ISA13"),
             row("Corrected or voided, and the claim it replaces", "CLM05-3 (7, 8) · REF*F8"),
             row("Lines: code, modifiers, units, billed, date of service", "SV1, DTP*472 · procedure_code, …"),
+            row("999: batch accepted or rejected, and each syntax error", "AK1, AK2, IK3, IK4, IK5"),
+            row("277CA: claim received, accepted or rejected, by whom", "HL 20 · NM1, TRN*2, STC, REF*1K"),
           ),
         ),
       ),
@@ -5187,13 +5307,13 @@ function exportClaims(patternIndex, rows) {
     const s = String(v ?? "");
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const head = ["payer", "payer_id", "claim", "sent_on", "batch", "file", "date_of_service", "claim_billed", "status", "issues", "days", "expected_by", "filing_deadline", "answered_on", "payer_claim_id", "procedure_code", "modifiers", "units", "billed", "line_status", "paid_as", "allowed", "paid", "expected_allowed", "detail"];
+  const head = ["payer", "payer_id", "claim", "sent_on", "batch", "file", "date_of_service", "claim_billed", "status", "issues", "days", "expected_by", "filing_deadline", "answered_on", "payer_claim_id", "acknowledgment", "acknowledged_by", "acknowledged_on", "acknowledgment_codes", "procedure_code", "modifiers", "units", "billed", "line_status", "paid_as", "allowed", "paid", "expected_allowed", "detail"];
   const list = rows || msRows().filter((r) => patternIndex == null || r.c.pattern === patternIndex);
   const out = [];
   for (const r of list) {
     const c = r.c;
     for (const l of c.lines) {
-      out.push([c.payer, c.payer_id, c.id, c.sent_on || "", c.batch, c.file, c.dos || "", c.billed.toFixed(2), c.status, c.issues.join(" "), c.days, c.expected_by || "", r.due != null && !msAnswered(c) ? isoDay(r.due) : "", c.answered_on || "", c.payer_claim_id || "", l.code, (l.mods || "").replace(/:/g, " "), l.units, l.billed.toFixed(2), l.status, l.paid_as || "", l.allowed != null ? l.allowed.toFixed(2) : "", l.paid != null ? l.paid.toFixed(2) : "", l.expected != null ? l.expected.toFixed(2) : "", msLineWhy(l)]);
+      out.push([c.payer, c.payer_id, c.id, c.sent_on || "", c.batch, c.file, c.dos || "", c.billed.toFixed(2), c.status, c.issues.join(" "), c.days, c.expected_by || "", r.due != null && !msAnswered(c) ? isoDay(r.due) : "", c.answered_on || "", c.payer_claim_id || c.ack?.payer_claim_id || "", c.ack?.text || "", c.ack?.by || "", c.ack?.on || "", (c.ack?.codes || []).join(" "), l.code, (l.mods || "").replace(/:/g, " "), l.units, l.billed.toFixed(2), l.status, l.paid_as || "", l.allowed != null ? l.allowed.toFixed(2) : "", l.paid != null ? l.paid.toFixed(2) : "", l.expected != null ? l.expected.toFixed(2) : "", msLineWhy(l, c)]);
     }
   }
   const p = patternIndex != null ? m.patterns[patternIndex] : null;
@@ -5237,6 +5357,9 @@ function openFilingSettings() {
   days.select();
 }
 
+// Claims to follow up now: rejected and not sent again, or overdue.
+const msToFollow = (m) => (m?.ready ? m.totals.overdue + (m.acks?.rejected || 0) : 0);
+
 function claimsStrip() {
   const m = matching();
   if (!m?.ready) return null;
@@ -5245,6 +5368,23 @@ function claimsStrip() {
   if (!t.overdue && !act.length) return null;
   const batches = m.patterns.filter((p) => p.kind === "lost_batch").length;
   const lines = t.missing_lines + t.recoded_lines;
+  const rej = m.acks?.rejected || 0;
+  if (rej) {
+    const lead = t.overdue ? `${plural(rej + t.overdue, "claim")} rejected or never answered · ${fmtMoney(m.acks.rejected_billed + t.overdue_billed)}` : `${plural(rej, "claim")} rejected, not sent again · ${fmtMoney(m.acks.rejected_billed)}`;
+    const rb = m.patterns.filter((p) => p.kind === "batch_rejected").length;
+    return el(
+      "a",
+      { class: "card wl-strip ms-strip", href: "#/claims" },
+      el("span", { class: "ws-icon" }, icon("file")),
+      el(
+        "span",
+        { class: "ws-text" },
+        el("strong", {}, lead),
+        el("span", {}, [rb ? plural(rb, "batch rejected", "batches rejected") : null, `${plural(rej, "claim")} rejected`, t.overdue ? `${plural(t.overdue, "claim")} overdue` : null, batches ? plural(batches, "batch never answered", "batches never answered") : null, lines ? `${plural(lines, "line")} not paid as sent` : null].filter(Boolean).join(" · ")),
+      ),
+      el("span", { class: "btn" }, "See claims sent", icon("arrowRight", "i sm")),
+    );
+  }
   return el(
     "a",
     { class: "card wl-strip ms-strip", href: "#/claims" },
@@ -5281,7 +5421,7 @@ function payerClaimsCard(p) {
   return el(
     "section",
     { class: "card payer-claims", style: { marginTop: "18px" } },
-    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Claims sent"), el("p", { class: "card-sub" }, `${fmtInt(row.sent)} sent · ${row.median_days != null ? `answers in ${plural(Math.round(row.median_days), "day")} (median), overdue after ${row.overdue_after} days` : `overdue after ${row.overdue_after} days`} · ${fmtInt(row.waiting)} waiting${row.overdue ? ` · ${fmtInt(row.overdue)} overdue (${fmtMoney(row.overdue_billed)})` : ""}`))),
+    el("div", { class: "card-head" }, el("div", {}, el("h3", { class: "card-title" }, "Claims sent"), el("p", { class: "card-sub" }, `${fmtInt(row.sent)} sent · ${row.median_days != null ? `answers in ${plural(Math.round(row.median_days), "day")} (median), overdue after ${row.overdue_after} days` : `overdue after ${row.overdue_after} days`} · ${fmtInt(row.waiting)} waiting${row.overdue ? ` · ${fmtInt(row.overdue)} overdue (${fmtMoney(row.overdue_billed)})` : ""}${row.rejected ? ` · ${fmtInt(row.rejected)} rejected, not sent again (${fmtMoney(row.rejected_billed)})` : ""}`))),
     pats.length
       ? el("div", { class: "mini-drifts" }, ...pats.map((x) => el("a", { class: "mini-drift", href: msUrl(x) }, el("span", { class: "mr-icon" }, icon((MS_KIND[x.kind] || MS_KIND.no_response).icon, "i sm")), el("span", {}, el("div", { class: "t" }, x.title), el("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } }, `${fmtMoney(x.amount)} · ${plural(x.claims, "claim")}`)))))
       : null,

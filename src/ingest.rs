@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const EXTENSIONS: &[&str] = &[
-    "835", "837", "edi", "era", "txt", "x12", "dat", "csv", "tsv",
+    "835", "837", "999", "277", "ack", "edi", "era", "txt", "x12", "dat", "csv", "tsv",
 ];
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -70,6 +70,8 @@ pub enum Format {
     Contract,
     /// Claims the practice sent: an 837 or a claims CSV.
     Sent,
+    /// Acknowledgments of claims sent: a 999, 277CA or 277.
+    Ack,
 }
 
 impl Format {
@@ -79,6 +81,7 @@ impl Format {
             Format::Csv => "csv",
             Format::Contract => "contract",
             Format::Sent => "sent",
+            Format::Ack => "ack",
         }
     }
 }
@@ -97,11 +100,14 @@ pub fn companion(text: &str) -> Option<Format> {
     if crate::claims::is_837(text) || (!x12 && crate::claims::looks_like_claims_csv(text)) {
         return Some(Format::Sent);
     }
+    if crate::ack::is_ack(text) {
+        return Some(Format::Ack);
+    }
     None
 }
 
-/// Parse one file's text (an 835, a template CSV, a fee schedule, or claims
-/// sent as an 837 or claims CSV) into the dataset, recording failures as
+/// Parse one file's text (an 835, a template CSV, a fee schedule, claims
+/// sent as an 837 or claims CSV, or their 999 and 277CA acknowledgments) into the dataset, recording failures as
 /// warnings. Returns the format when anything was read. A file with the same
 /// contents as one already read is skipped, with a warning, so its payments
 /// or claims aren't counted twice.
@@ -158,6 +164,18 @@ fn read_text(ds: &mut Dataset, name: &str, text: &str) -> Option<Format> {
     }
     if crate::claims::is_837(text) {
         return add_sent(ds, name, text, crate::claims::parse_837(text));
+    }
+    if crate::ack::is_ack(text) {
+        return match crate::ack::parse(text) {
+            Ok(a) => {
+                ds.add_acks(name, text.len(), a);
+                Some(Format::Ack)
+            }
+            Err(e) => {
+                ds.warnings.push(format!("{name}: {e}"));
+                None
+            }
+        };
     }
     match parse_835(text) {
         Err(_) if crate::claims::looks_like_claims_csv(text) => {

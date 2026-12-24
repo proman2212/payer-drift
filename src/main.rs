@@ -23,7 +23,8 @@ struct Cli {
 #[derive(clap::Args, Clone)]
 struct Source {
     /// 835 files or directories to learn from (searched recursively). Fee
-    /// schedules and 837s of claims sent can go here too.
+    /// schedules, 837s of claims sent and their 999s and 277CAs can go here
+    /// too.
     #[arg(short, long = "data", value_name = "PATH")]
     data: Vec<PathBuf>,
     /// Use the built-in synthetic practice (the default when no --data is given).
@@ -97,8 +98,9 @@ enum Cmd {
     Match {
         #[command(flatten)]
         source: Source,
-        /// 837 files or claims CSVs of claims sent. They can also go in
-        /// --data. With the demo, they replace the demo's own.
+        /// 837 files or claims CSVs of claims sent, with any 999 and 277CA
+        /// acknowledgments of them. They can also go in --data. With the
+        /// demo, they replace the demo's own.
         #[arg(long, value_name = "FILE")]
         sent: Vec<PathBuf>,
         /// List every claim to follow up, not only the oldest.
@@ -158,6 +160,11 @@ enum Cmd {
         /// batches, instead, to try `match` on.
         #[arg(long, conflicts_with_all = ["csv", "claims", "contract"])]
         sent: bool,
+        /// Write what came back for the claims sent instead: the
+        /// clearinghouse's 999s and 277CAs and the payers' 277CAs, into a
+        /// folder.
+        #[arg(long, conflicts_with_all = ["csv", "claims", "contract", "sent"])]
+        acks: bool,
         #[arg(long, default_value_t = 835, hide = true)]
         seed: u64,
     },
@@ -283,6 +290,35 @@ fn print_matching(m: &matching::Matching, all: bool) {
             "  Median {:.0} days from sending to an answer; {:.0}% answered within 30 days.",
             d,
             w * 100.0
+        );
+    }
+    if let Some(a) = &m.acks {
+        let first = if a.claims > 0 {
+            format!(
+                "{:.1}% accepted the first time",
+                a.accepted_first as f64 * 100.0 / a.claims as f64
+            )
+        } else {
+            "none acknowledged".into()
+        };
+        println!(
+            "  Acknowledgments {} to {}: {first}  ·  {}  ·  {} resent after a rejection{}",
+            date(a.first),
+            date(a.last),
+            p.c(
+                if a.rejected > 0 { "31" } else { "2" },
+                &format!(
+                    "{} rejected, not sent again ({})",
+                    int(a.rejected),
+                    fmt_money(a.rejected_billed)
+                )
+            ),
+            int(a.resent),
+            if a.unacknowledged > 0 {
+                format!("  ·  {} never acknowledged", int(a.unacknowledged))
+            } else {
+                String::new()
+            }
         );
     }
     println!();
@@ -867,7 +903,9 @@ fn main() -> Result<()> {
             if !sent.is_empty() {
                 if ds.synthetic {
                     ds.sent.clear();
-                    ds.files.retain(|f| f.kind != "sent");
+                    ds.acks.clear();
+                    ds.batch_acks.clear();
+                    ds.files.retain(|f| !matches!(f.kind, "sent" | "ack"));
                 }
                 for f in ingest::list_files(&sent)? {
                     let text = String::from_utf8_lossy(&std::fs::read(&f)?).into_owned();
@@ -875,9 +913,12 @@ fn main() -> Result<()> {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("claims.837");
-                    if ingest::add_text(&mut ds, name, &text) != Some(ingest::Format::Sent) {
+                    if !matches!(
+                        ingest::add_text(&mut ds, name, &text),
+                        Some(ingest::Format::Sent | ingest::Format::Ack)
+                    ) {
                         anyhow::bail!(
-                            "{}: not an 837 or a claims CSV ({})",
+                            "{}: not an 837, a claims CSV, a 999 or a 277CA ({})",
                             f.display(),
                             ds.warnings.last().map_or("unreadable", |w| w.as_str())
                         );
@@ -1046,6 +1087,33 @@ fn main() -> Result<()> {
         }
         Cmd::Demo {
             out,
+            acks: true,
+            seed,
+            ..
+        } => {
+            let out = if out == Path::new("demo-835") {
+                PathBuf::from("demo-acks")
+            } else {
+                out
+            };
+            std::fs::create_dir_all(&out)?;
+            let acks = synth::practice(seed).acks;
+            for f in &acks {
+                std::fs::write(out.join(&f.name), &f.content)?;
+            }
+            println!(
+                "wrote the demo practice's acknowledgments ({}) to {}\n  match them with: payer-drift match --demo --sent {} --sent {}",
+                acks.iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                out.display(),
+                synth::DEMO_SENT_FILE,
+                out.display()
+            );
+        }
+        Cmd::Demo {
+            out,
             sent: true,
             seed,
             ..
@@ -1099,8 +1167,11 @@ fn main() -> Result<()> {
                 synth::demo_contract_csv(),
             )?;
             std::fs::write(out.join(&practice.sent.name), &practice.sent.content)?;
+            for f in &practice.acks {
+                std::fs::write(out.join(&f.name), &f.content)?;
+            }
             println!(
-                "wrote {} synthetic 835 files, the practice's fee schedule ({}) and the claims it sent ({}) to {}",
+                "wrote {} synthetic 835 files, the practice's fee schedule ({}), the claims it sent ({}) and their 999 and 277CA acknowledgments to {}",
                 practice.remittances.len(),
                 synth::DEMO_CONTRACT_FILE,
                 practice.sent.name,

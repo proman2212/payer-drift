@@ -68,8 +68,11 @@ jobs:
           node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv --expect-drifts 6 --expect-underpaid 3
       - name: Engine checks the demo's sample claims
         run: node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm --demo-claims examples/claims-sample.837
-      - name: Engine matches the demo's claims sent with its remittances
+      - name: Engine matches the demo's claims sent with its acknowledgments and remittances
         run: |
           ./target/release/payer-drift demo --sent --out demo-claims-sent.837
-          patterns=$(./target/release/payer-drift match --demo --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).patterns.length))')
-          node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv demo-claims-sent.837 --expect-drifts 6 --expect-underpaid 3 --expect-matching "$patterns"
+          ./target/release/payer-drift demo --acks --out demo-acks
+          ./target/release/payer-drift match --demo --json > demo-matching.json
+          node scripts/engine-smoke.mjs target/wasm32-unknown-unknown/wasm/payer_drift_wasm.wasm demo-practice.csv demo-fee-schedule.csv demo-claims-sent.837 demo-acks/*.x12 --expect-drifts 6 --expect-underpaid 3 \
+            --expect-matching "$(node -p 'require("./demo-matching.json").patterns.length')" \
+            --expect-rejected "$(node -p 'require("./demo-matching.json").acks.rejected')"

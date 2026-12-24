@@ -36,6 +36,12 @@ pub struct ClaimIn {
     /// The 837 transaction it was sent in (BHT03, or the ISA control number).
     #[serde(skip)]
     pub batch: String,
+    /// The 837's group and transaction set control numbers (GS06 and ST02),
+    /// which a 999 acknowledges.
+    #[serde(skip)]
+    pub group: String,
+    #[serde(skip)]
+    pub set: String,
 }
 
 impl ClaimIn {
@@ -146,6 +152,8 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
     let mut sent_on: Option<NaiveDate> = None;
     let mut batch = String::new();
     let mut group_date: Option<NaiveDate> = None;
+    let mut group = String::new();
+    let mut set = String::new();
     let mut interchange = String::new();
     let mut payer = (String::new(), String::new());
     let mut cur: Option<ClaimIn> = None;
@@ -187,7 +195,10 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
     for s in &segs {
         match s.id {
             "ISA" => interchange = s.el(13).trim().to_string(),
-            "GS" => group_date = ymd(s.el(4)),
+            "GS" => {
+                group_date = ymd(s.el(4));
+                group = s.el(6).trim().to_string();
+            }
             "BHT" => {
                 sent_on = ymd(s.el(4)).or(group_date);
                 let r = s.el(3).trim();
@@ -202,6 +213,7 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
                 in_claim = false;
                 sent_on = group_date;
                 batch = interchange.clone();
+                set = s.el(2).trim().to_string();
                 let v = s.el(3);
                 formats.push(if v.contains("X222") {
                     "837P"
@@ -237,6 +249,8 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
                     frequency: freq.to_string(),
                     submitted: sent_on,
                     batch: batch.clone(),
+                    group: group.clone(),
+                    set: set.clone(),
                     ..Default::default()
                 });
             }
@@ -607,7 +621,7 @@ pub fn parse_csv(text: &str) -> Result<Batch, String> {
                     original_ref: get(&row, Col::OriginalRef),
                     lines: vec![line],
                     submitted: parse_date(&get(&row, Col::Submitted)),
-                    batch: String::new(),
+                    ..Default::default()
                 });
             }
         }

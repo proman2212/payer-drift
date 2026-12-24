@@ -7,7 +7,13 @@
 //! and a whole batch with no answer stands out from scattered ones. Lines a
 //! payer left off its answer, or paid under another code, are found by
 //! comparing the lines sent with the lines decided.
+//!
+//! With the clearinghouse's 999s and the 277CAs of the clearinghouse and the
+//! payers, each claim also shows where it stopped: a batch rejected before
+//! it reached any payer, a claim a payer rejected and nobody sent again, a
+//! claim the payer accepted and then never decided.
 
+use crate::ack::{BatchAck, ClaimAck, Stage};
 use crate::claims::LineIn;
 use crate::contract::{self, Index};
 use crate::detect::{Drift, fmt_date, fmt_int, fmt_money};
@@ -35,6 +41,8 @@ const BATCH_MIN: usize = 3;
 /// Fewest lines paid under another code for a pattern.
 const RECODE_MIN: usize = 3;
 const MAX_UNMATCHED: usize = 100;
+/// A 277 or 999 dated this long after a claim was sent can still be about it.
+const ACK_WINDOW: i64 = 120;
 /// Age buckets of claims still waiting, in days since they were sent.
 const AGES: [(i64, i64, &str); 5] = [
     (0, 30, "0–30 days"),
@@ -61,6 +69,9 @@ pub struct Matching {
     pub claims: Vec<ClaimRow>,
     pub aging: Vec<AgeBucket>,
     pub unmatched: Unmatched,
+    /// What the 999s and 277CAs said, when any were added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acks: Option<AckTotals>,
     pub method: String,
 }
 
@@ -109,6 +120,8 @@ pub struct PayerRow {
     pub waiting_billed: f64,
     pub overdue: usize,
     pub overdue_billed: f64,
+    pub rejected: usize,
+    pub rejected_billed: f64,
     pub median_days: Option<f64>,
     pub p95_days: Option<f64>,
     /// A claim waiting longer than this many days is overdue.
@@ -180,6 +193,72 @@ pub struct CodeCount {
     pub amount: f64,
 }
 
+/// The acknowledgments of the claims sent.
+#[derive(Serialize, Default, Clone)]
+pub struct AckTotals {
+    pub files: usize,
+    /// The dates the acknowledgments cover.
+    pub first: Option<NaiveDate>,
+    pub last: Option<NaiveDate>,
+    /// Claims with an acknowledgment of their first submission.
+    pub claims: usize,
+    /// Of those, accepted the first time they were sent.
+    pub accepted_first: usize,
+    /// Claims rejected and not sent again since.
+    pub rejected: usize,
+    pub rejected_billed: f64,
+    /// Of those, rejected with their whole batch by a 999.
+    pub batch_rejected: usize,
+    /// Claims rejected once, then sent again and accepted.
+    pub resent: usize,
+    /// Claims waiting that a payer has accepted for processing.
+    pub payer_accepted_waiting: usize,
+    /// Claims waiting with no acknowledgment at all, though the
+    /// acknowledgments cover the day they were sent.
+    pub unacknowledged: usize,
+    /// Median days from sending a claim to the payer accepting it.
+    pub median_payer_days: Option<f64>,
+}
+
+/// The latest acknowledgment of a claim's submission.
+#[derive(Serialize, Clone, Default)]
+pub struct AckBrief {
+    /// `batch_accepted` or `batch_rejected` (a 999), or `received`,
+    /// `accepted`, `rejected`, `not_found` or `error` (a 277).
+    pub stage: &'static str,
+    /// Who said so: the clearinghouse or the payer.
+    pub by: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub by_payer: bool,
+    pub on: Option<NaiveDate>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub payer_claim_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub trace: String,
+}
+
+/// One step of a claim's way from being sent to being decided.
+#[derive(Serialize, Clone)]
+pub struct Step {
+    pub on: Option<NaiveDate>,
+    /// `sent`, `resent`, `corrected`, `batch_accepted`, `batch_rejected`,
+    /// `received`, `accepted`, `rejected`, `not_found`, `error`, `paid`,
+    /// `denied`, `partial` or `reversed`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reference: String,
+}
+
 #[derive(Serialize)]
 pub struct ClaimRow {
     pub key: String,
@@ -196,10 +275,10 @@ pub struct ClaimRow {
     pub file: String,
     pub batch: String,
     pub billed: f64,
-    /// `waiting`, `overdue`, `paid`, `denied` or `partial`.
+    /// `waiting`, `overdue`, `rejected`, `paid`, `denied` or `partial`.
     pub status: &'static str,
     /// Any of `no_response`, `slow`, `resubmitted`, `missing_lines`,
-    /// `recoded`, `other_payer` and `no_remittances`.
+    /// `recoded`, `other_payer`, `no_remittances`, `rejected` and `no_ack`.
     pub issues: Vec<&'static str>,
     /// Waiting: days since sent. Answered: days it took.
     pub days: i64,
@@ -212,6 +291,12 @@ pub struct ClaimRow {
     pub answered_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<usize>,
+    /// The latest acknowledgment: of the rejected submission for a claim
+    /// rejected, else of the one waiting or answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack: Option<AckBrief>,
+    /// Sent, acknowledged, rejected, sent again, decided: oldest first.
+    pub history: Vec<Step>,
     pub lines: Vec<LineRow>,
 }
 
@@ -323,11 +408,337 @@ struct Slot {
 struct Group<'a> {
     slot: usize,
     id: &'a str,
+    /// The submissions matched with decisions: every one not rejected (or
+    /// every one, when all were rejected), oldest first.
     subs: Vec<&'a SentClaim>,
+    /// Every submission, oldest first, with its index in `Dataset::sent`.
+    all: Vec<(usize, &'a SentClaim)>,
 }
 
 fn sent_on(s: &SentClaim) -> Option<NaiveDate> {
     s.claim.submitted.or_else(|| s.claim.dos())
+}
+
+/// What came back for one claim sent: the 999 for its transaction set and
+/// its 277 statuses, oldest first (a payer's after a clearinghouse's of the
+/// same day).
+#[derive(Default, Clone)]
+struct SubAck<'a> {
+    batch: Option<&'a BatchAck>,
+    claims: Vec<&'a ClaimAck>,
+}
+
+/// The latest word on a claim sent.
+enum Word<'a> {
+    Batch(&'a BatchAck),
+    Claim(&'a ClaimAck),
+}
+
+impl<'a> SubAck<'a> {
+    fn any(&self) -> bool {
+        self.batch.is_some() || !self.claims.is_empty()
+    }
+
+    /// The last 277 status, unless a 999 came after it.
+    fn word(&self) -> Option<Word<'a>> {
+        match (self.batch, self.claims.last()) {
+            (Some(b), Some(c)) if b.date > c.date => Some(Word::Batch(b)),
+            (_, Some(c)) => Some(Word::Claim(c)),
+            (Some(b), None) => Some(Word::Batch(b)),
+            (None, None) => None,
+        }
+    }
+
+    /// Rejected (or not found) and never accepted after.
+    fn refused(&self) -> bool {
+        match self.word() {
+            Some(Word::Batch(b)) => b.rejected(),
+            Some(Word::Claim(c)) => c.refused(),
+            None => false,
+        }
+    }
+
+    fn payer_accepted(&self) -> Option<&'a ClaimAck> {
+        self.claims
+            .iter()
+            .find(|c| c.by_payer && c.stage() == Some(Stage::Accepted))
+            .copied()
+    }
+}
+
+fn near_sent(sent: Option<NaiveDate>, ack: Option<NaiveDate>) -> bool {
+    match (sent, ack) {
+        (Some(s), Some(a)) => a >= s - Duration::days(1) && a <= s + Duration::days(ACK_WINDOW),
+        _ => true,
+    }
+}
+
+/// Each acknowledgment, linked to the claim sent it answers: a 999 by the
+/// 837's group and set control numbers, a 277 by claim number, then the
+/// batch it names, the payer, the charge and the latest sent before it.
+fn link_acks<'a>(ds: &'a Dataset, sub_slot: &[usize], slots: &[Slot]) -> Vec<SubAck<'a>> {
+    let mut out = vec![SubAck::default(); ds.sent.len()];
+    if ds.acks.is_empty() && ds.batch_acks.is_empty() {
+        return out;
+    }
+    let mut by_group: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, s) in ds.sent.iter().enumerate() {
+        if !s.claim.group.is_empty() {
+            by_group.entry(s.claim.group.as_str()).or_default().push(i);
+        }
+        by_id.entry(s.claim.id.as_str()).or_default().push(i);
+    }
+    for b in &ds.batch_acks {
+        for &i in by_group.get(b.group.as_str()).into_iter().flatten() {
+            let s = &ds.sent[i];
+            if b.set.as_deref().is_some_and(|set| set != s.claim.set)
+                || !near_sent(sent_on(s), b.date)
+            {
+                continue;
+            }
+            let cur = &mut out[i].batch;
+            if cur.is_none_or(|c| c.date <= b.date) {
+                *cur = Some(b);
+            }
+        }
+    }
+    let keys: Vec<(String, String)> = ds
+        .payers
+        .iter()
+        .map(|p| (p.key.clone(), p.name.clone()))
+        .collect();
+    let mut payer_slot: HashMap<(&str, &str), Option<usize>> = HashMap::new();
+    for a in &ds.acks {
+        let Some(ix) = by_id.get(a.claim_id.as_str()) else {
+            continue;
+        };
+        let ps = if a.by_payer {
+            *payer_slot
+                .entry((a.source_id.as_str(), a.source.as_str()))
+                .or_insert_with(|| {
+                    contract::match_payer(&keys, &a.source_id, &a.source)
+                        .and_then(|p| slots.iter().position(|s| s.ds == Some(p)))
+                })
+        } else {
+            None
+        };
+        let best = ix
+            .iter()
+            .copied()
+            .filter(|&i| near_sent(sent_on(&ds.sent[i]), a.date))
+            .max_by_key(|&i| {
+                let s = &ds.sent[i];
+                (
+                    !a.batch.is_empty() && a.batch == s.batch,
+                    ps.is_none_or(|p| p == sub_slot[i]),
+                    a.charge
+                        .is_some_and(|c| (c - s.claim.billed()).abs() < 0.005),
+                    sent_on(s),
+                )
+            });
+        if let Some(i) = best {
+            out[i].claims.push(a);
+        }
+    }
+    for s in &mut out {
+        s.claims.sort_by_key(|c| (c.date, c.by_payer));
+    }
+    out
+}
+
+/// Clearinghouse names by the IDs they send 999s under, from their 277CAs.
+fn clearinghouses(ds: &Dataset) -> HashMap<&str, &str> {
+    let mut out = HashMap::new();
+    for a in ds.acks.iter().filter(|a| !a.by_payer) {
+        if !a.source_id.is_empty() && !a.source.is_empty() {
+            out.entry(a.source_id.as_str()).or_insert(a.source.as_str());
+        }
+    }
+    out
+}
+
+fn house_name(b: &BatchAck, houses: &HashMap<&str, &str>) -> String {
+    houses
+        .get(b.sender.as_str())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "Clearinghouse".into())
+}
+
+fn stage_name(st: Option<Stage>) -> &'static str {
+    match st {
+        Some(Stage::Received) => "received",
+        Some(Stage::Accepted) => "accepted",
+        Some(Stage::Rejected) => "rejected",
+        Some(Stage::NotFound) => "not_found",
+        Some(Stage::Error) => "error",
+        None => "status",
+    }
+}
+
+fn batch_text(b: &BatchAck) -> String {
+    let what = crate::ack::ack_code_text(&b.code);
+    let errors: Vec<String> = b.errors.iter().map(|e| e.text.clone()).collect();
+    if b.rejected() && !errors.is_empty() {
+        format!("999 {}: {}", what.to_lowercase(), errors_text(&errors))
+    } else {
+        format!("999 {}", what.to_lowercase())
+    }
+}
+
+/// A 999's errors in a phrase. Errors in one segment read as one: "NM1
+/// segment 7 in loop 2010AA (billing provider): NM108 and NM109 required
+/// data elements missing".
+fn errors_text(errors: &[String]) -> String {
+    let split = |e: &str| {
+        e.rsplit_once(": ")
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+    };
+    let tail = |p: &str| {
+        p.split_once(' ')
+            .map(|x| x.1.to_string())
+            .unwrap_or_default()
+    };
+    match errors {
+        [] => String::new(),
+        [one] => one.clone(),
+        _ if errors.len() <= 3 => {
+            let parts: Option<Vec<(String, String)>> = errors.iter().map(|e| split(e)).collect();
+            match parts {
+                Some(parts)
+                    if parts
+                        .iter()
+                        .all(|(place, p)| *place == parts[0].0 && tail(p) == tail(&parts[0].1)) =>
+                {
+                    let els: Vec<&str> = parts
+                        .iter()
+                        .map(|(_, p)| p.split(' ').next().unwrap_or(""))
+                        .collect();
+                    format!(
+                        "{}: {} {}",
+                        parts[0].0,
+                        els.join(" and "),
+                        tail(&parts[0].1).replace("data element ", "data elements ")
+                    )
+                }
+                _ => errors.join("; "),
+            }
+        }
+        [one, rest @ ..] => format!("{one}, and {} more", plural(rest.len(), "error", "errors")),
+    }
+}
+
+fn claim_text(c: &ClaimAck) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for st in &c.statuses {
+        let t = st.text();
+        if !parts.contains(&t) {
+            parts.push(t);
+        }
+    }
+    let mut out = parts.join("; ");
+    let lines: Vec<String> = c
+        .lines
+        .iter()
+        .filter(|l| {
+            l.statuses.iter().any(|s| {
+                matches!(
+                    stage_of(&s.category),
+                    Some(Stage::Rejected | Stage::NotFound)
+                )
+            })
+        })
+        .map(|l| format!("{} ({})", l.code, l.statuses[0].text().to_lowercase()))
+        .collect();
+    if !lines.is_empty() {
+        out.push_str(&format!(". Lines: {}", lines.join(", ")));
+    }
+    out
+}
+
+use crate::ack::stage_of;
+
+fn brief(sa: &SubAck, houses: &HashMap<&str, &str>) -> Option<AckBrief> {
+    Some(match sa.word()? {
+        Word::Batch(b) => AckBrief {
+            stage: if b.rejected() {
+                "batch_rejected"
+            } else {
+                "batch_accepted"
+            },
+            by: house_name(b, houses),
+            by_payer: false,
+            on: b.date,
+            text: batch_text(b),
+            codes: Vec::new(),
+            payer_claim_id: String::new(),
+            trace: String::new(),
+        },
+        Word::Claim(c) => AckBrief {
+            stage: stage_name(c.stage()),
+            by: c.source.clone(),
+            by_payer: c.by_payer,
+            on: c.date,
+            text: claim_text(c),
+            codes: c.statuses.iter().map(|s| s.key()).collect(),
+            payer_claim_id: c.payer_claim_id.clone(),
+            trace: c.trace.clone(),
+        },
+    })
+}
+
+/// The steps of one submission: sent, then what came back for it.
+fn sub_steps(
+    s: &SentClaim,
+    kind: &'static str,
+    file: &str,
+    sa: &SubAck,
+    houses: &HashMap<&str, &str>,
+    out: &mut Vec<Step>,
+) {
+    out.push(Step {
+        on: sent_on(s),
+        kind,
+        by: String::new(),
+        text: format!(
+            "{} in batch {} ({file})",
+            money(s.claim.billed()),
+            if s.batch.is_empty() { "?" } else { &s.batch }
+        ),
+        codes: Vec::new(),
+        errors: Vec::new(),
+        reference: s.batch.clone(),
+    });
+    if let Some(b) = sa.batch {
+        out.push(Step {
+            on: b.date,
+            kind: if b.rejected() {
+                "batch_rejected"
+            } else {
+                "batch_accepted"
+            },
+            by: house_name(b, houses),
+            text: format!("999 {}", crate::ack::ack_code_text(&b.code).to_lowercase()),
+            codes: Vec::new(),
+            errors: b.errors.iter().map(|e| e.text.clone()).collect(),
+            reference: format!("{}/{}", b.group, b.set.as_deref().unwrap_or("")),
+        });
+    }
+    for c in &sa.claims {
+        out.push(Step {
+            on: c.date,
+            kind: stage_name(c.stage()),
+            by: c.source.clone(),
+            text: claim_text(c),
+            codes: c.statuses.iter().map(|s| s.key()).collect(),
+            errors: Vec::new(),
+            reference: if c.payer_claim_id.is_empty() {
+                c.trace.clone()
+            } else {
+                c.payer_claim_id.clone()
+            },
+        });
+    }
 }
 
 /// How long a payer takes to answer, and when a claim is overdue.
@@ -440,6 +851,8 @@ struct Outcome {
     lines: Vec<LineRow>,
     paid: f64,
     payer_claim_id: String,
+    /// Every remittance claim that decided it, oldest first.
+    decisions: Vec<usize>,
 }
 
 /// The amount a code would have been allowed: the contract rate, else the
@@ -482,7 +895,8 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
     let mut slot_of: HashMap<String, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of: HashMap<(usize, &str), usize> = HashMap::new();
-    for s in &ds.sent {
+    let mut sub_slot = vec![0usize; ds.sent.len()];
+    for (ix, s) in ds.sent.iter().enumerate() {
         let c = &s.claim;
         let slot = match contract::match_payer(&keys, &c.payer_id, &c.payer_name) {
             Some(p) => {
@@ -512,19 +926,38 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
                 })
             }
         };
+        sub_slot[ix] = slot;
         let gi = *group_of.entry((slot, c.id.as_str())).or_insert_with(|| {
             groups.push(Group {
                 slot,
                 id: &c.id,
                 subs: Vec::new(),
+                all: Vec::new(),
             });
             groups.len() - 1
         });
-        groups[gi].subs.push(s);
+        groups[gi].all.push((ix, s));
     }
+    // What the clearinghouse and payers said about each claim sent. A
+    // submission rejected (and not accepted since) never reached the payer:
+    // it isn't matched with decisions, and a claim sent again after it is
+    // the one waiting, not a correction.
+    let sub_acks = link_acks(ds, &sub_slot, &slots);
+    let houses = clearinghouses(ds);
     for g in &mut groups {
         // Stable: same-day corrections keep the order they were read in.
-        g.subs.sort_by_key(|s| sent_on(s));
+        g.all.sort_by_key(|(_, s)| sent_on(s));
+        let kept: Vec<&SentClaim> = g
+            .all
+            .iter()
+            .filter(|(i, _)| !sub_acks[*i].refused())
+            .map(|(_, s)| *s)
+            .collect();
+        g.subs = if kept.is_empty() {
+            g.all.iter().map(|(_, s)| *s).collect()
+        } else {
+            kept
+        };
     }
 
     // Decisions by claim number, in remittance order.
@@ -639,6 +1072,8 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
                 waiting_billed: 0.0,
                 overdue: 0,
                 overdue_billed: 0.0,
+                rejected: 0,
+                rejected_billed: 0.0,
                 median_days: e.median.map(|v| (v * 10.0).round() / 10.0),
                 p95_days: e.p95.map(|v| v.round()),
                 overdue_after: e.after,
@@ -666,6 +1101,27 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
         })
         .collect();
     let mut first_answers: Vec<f64> = Vec::new();
+    let ack_dates: Vec<NaiveDate> = ds
+        .acks
+        .iter()
+        .filter_map(|a| a.date)
+        .chain(ds.batch_acks.iter().filter_map(|b| b.date))
+        .collect();
+    let mut at = AckTotals {
+        files: ds.files.iter().filter(|f| f.kind == "ack").count(),
+        first: ack_dates.iter().min().copied(),
+        last: ack_dates.iter().max().copied(),
+        ..Default::default()
+    };
+    // Claims sent on these days should have been acknowledged by now.
+    let (ack_first, ack_last) = (at.first, at.last);
+    let covered = |d: Option<NaiveDate>| match (d, ack_first, ack_last) {
+        (Some(d), Some(f), Some(l)) => d >= f - Duration::days(1) && d <= l - Duration::days(2),
+        _ => false,
+    };
+    let mut payer_ack_days: Vec<f64> = Vec::new();
+    // (who rejected, status) → (claims resent after it, first rejected).
+    let mut resent_by: HashMap<(String, String), (usize, Option<NaiveDate>)> = HashMap::new();
     // (payer, file, batch) → (claims, answered); and the latest claim each
     // payer answered, by date sent.
     let mut batches: HashMap<(usize, String, String), (usize, usize)> = HashMap::new();
@@ -680,6 +1136,49 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
         }
         let e = &expects[g.slot];
         let first = g.subs[0];
+        let ix_of = |c: &SentClaim| {
+            g.all
+                .iter()
+                .find(|(_, s)| std::ptr::eq(*s, c))
+                .map(|(i, _)| *i)
+                .expect("a submission of the group")
+        };
+        let latest_ack = &sub_acks[ix_of(latest)];
+        let (last_ix, last_all) = *g.all.last().expect("a group has a claim");
+        // The latest submission was rejected, and nothing was decided after.
+        let rejected_now = sub_acks[last_ix].refused()
+            && !(o.answered
+                && o.answered_on.is_some_and(|a| {
+                    sent_on(last_all).is_none_or(|s| a >= s - Duration::days(EARLY))
+                }));
+        // Acknowledgments: accepted the first time, or rejected and resent.
+        if sub_acks[g.all[0].0].any() {
+            at.claims += 1;
+            if !sub_acks[g.all[0].0].refused() {
+                at.accepted_first += 1;
+            }
+        }
+        let first_ref = g.all.iter().position(|(i, _)| sub_acks[*i].refused());
+        let last_ok = g.all.iter().rposition(|(i, _)| !sub_acks[*i].refused());
+        if let (Some(a), Some(b)) = (first_ref, last_ok)
+            && b > a
+        {
+            at.resent += 1;
+            if let Some(br) = brief(&sub_acks[g.all[a].0], &houses) {
+                let key = br.codes.first().cloned().unwrap_or(br.stage.to_string());
+                let e = resent_by.entry((br.by.clone(), key)).or_default();
+                e.0 += 1;
+                e.1 = match e.1 {
+                    Some(d) => Some(d.min(br.on.unwrap_or(d))),
+                    None => br.on,
+                };
+            }
+        }
+        if let Some(pa) = latest_ack.payer_accepted()
+            && let (Some(a), Some(s)) = (pa.date, sent_on(latest))
+        {
+            payer_ack_days.push((a - s).num_days().max(0) as f64);
+        }
         let billed = round2(latest.claim.billed());
         let dos = first.claim.dos();
         let file = ds.files[latest.file as usize].name.clone();
@@ -760,6 +1259,23 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
             }
             let sent = sent_on(latest).unwrap_or(as_of);
             days = o.answered_on.map_or(0, |a| (a - sent).num_days().max(0));
+            if rejected_now {
+                // A correction sent after the answer was rejected.
+                issues.push("rejected");
+            }
+        } else if rejected_now {
+            status = "rejected";
+            issues.push("rejected");
+            let br = brief(&sub_acks[last_ix], &houses);
+            let on = br.as_ref().and_then(|b| b.on).or(sent_on(last_all));
+            days = on.map_or(0, |d| (as_of - d).num_days().max(0));
+            at.rejected += 1;
+            at.rejected_billed += billed;
+            if br.is_some_and(|b| b.stage == "batch_rejected") {
+                at.batch_rejected += 1;
+            }
+            pr.rejected += 1;
+            pr.rejected_billed += billed;
         } else {
             let from = if e.from_service {
                 dos.or_else(|| sent_on(latest))
@@ -782,6 +1298,12 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
             }
             if slot.ds.is_none() {
                 issues.push("no_remittances");
+            }
+            if latest_ack.payer_accepted().is_some() {
+                at.payer_accepted_waiting += 1;
+            } else if !latest_ack.any() && covered(sent_on(latest)) {
+                issues.push("no_ack");
+                at.unacknowledged += 1;
             }
             if overdue {
                 issues.push("no_response");
@@ -814,17 +1336,76 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
         if issues.is_empty() && matches!(status, "paid" | "denied" | "partial") {
             continue;
         }
+        // A rejected claim is shown as the submission rejected.
+        let shown = if rejected_now { last_all } else { latest };
+        let mut history: Vec<Step> = Vec::new();
+        for (k, (i, s)) in g.all.iter().enumerate() {
+            let kind = if k == 0 {
+                "sent"
+            } else if s.claim.frequency == "8" {
+                "voided"
+            } else if s.claim.is_replacement() {
+                "corrected"
+            } else {
+                "resent"
+            };
+            let fname = &ds.files[s.file as usize].name;
+            sub_steps(s, kind, fname, &sub_acks[*i], &houses, &mut history);
+        }
+        // Every remittance that decided it: an answer to the original
+        // before a correction, and the answer to the correction.
+        for &ci in &o.decisions {
+            let c = &ds.claims[ci];
+            let (s0, s1) = ranges[ci];
+            let denied: Vec<&crate::model::Line> =
+                ds.lines[s0..s1].iter().filter(|l| l.denied).collect();
+            let mut reasons: Vec<String> = Vec::new();
+            for l in &denied {
+                if let Some((k, _)) = l.adj.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    let r = ds.carcs.name(*k).to_string();
+                    if !reasons.contains(&r) {
+                        reasons.push(r);
+                    }
+                }
+            }
+            let (kind, text) = if c.status == 22 {
+                ("reversed", format!("Payment reversed: {}", money(c.paid)))
+            } else if c.paid <= 0.0 {
+                ("denied", "Denied on the remittance".to_string())
+            } else if !denied.is_empty() {
+                (
+                    "partial",
+                    format!(
+                        "Paid {}, {} denied, on the remittance",
+                        money(c.paid),
+                        plural(denied.len(), "line", "lines")
+                    ),
+                )
+            } else {
+                ("paid", format!("Paid {} on the remittance", money(c.paid)))
+            };
+            history.push(Step {
+                on: Some(c.remit),
+                kind,
+                by: ds.payers[c.payer as usize].name.clone(),
+                text,
+                codes: reasons,
+                errors: Vec::new(),
+                reference: c.payer_claim_id.clone(),
+            });
+        }
+        history.sort_by_key(|st| st.on);
         rows.push(ClaimRow {
             key: format!("{}|{}", slot.key, g.id),
             id: g.id.to_string(),
             payer_id: slot.key.clone(),
             payer: slot.name.clone(),
             dos,
-            sent_on: sent_on(latest),
-            dated_by_service: latest.claim.submitted.is_none(),
-            submissions: g.subs.len(),
-            file,
-            batch: latest.batch.clone(),
+            sent_on: sent_on(shown),
+            dated_by_service: shown.claim.submitted.is_none(),
+            submissions: g.all.len(),
+            file: ds.files[shown.file as usize].name.clone(),
+            batch: shown.batch.clone(),
             billed,
             status,
             issues,
@@ -835,8 +1416,14 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
             payer_claim_id: o.payer_claim_id,
             answered_by: o.other_payer.map(|p| ds.payers[p].name.clone()),
             pattern: None,
+            ack: brief(&sub_acks[ix_of(shown)], &houses),
+            history,
             lines: o.lines,
         });
+    }
+    at.rejected_billed = round2(at.rejected_billed);
+    if !payer_ack_days.is_empty() {
+        at.median_payer_days = Some(stats::median(&payer_ack_days));
     }
     totals.billed = round2(totals.billed);
     totals.paid_amount = round2(totals.paid_amount);
@@ -854,6 +1441,7 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
     }
     for p in &mut prow {
         p.billed = round2(p.billed);
+        p.rejected_billed = round2(p.rejected_billed);
         p.waiting_billed = round2(p.waiting_billed);
         p.overdue_billed = round2(p.overdue_billed);
         for v in &mut p.aging {
@@ -861,13 +1449,22 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
         }
     }
 
-    let patterns = find_patterns(&mut rows, &slots, &expects, &batches, &latest_answered);
+    let acks_loaded = at.files > 0 || !ds.acks.is_empty() || !ds.batch_acks.is_empty();
+    let patterns = find_patterns(
+        &mut rows,
+        &slots,
+        &expects,
+        &batches,
+        &latest_answered,
+        acks_loaded,
+        &resent_by,
+    );
 
-    // Claims to look at first: overdue, then answered with a problem, then
-    // waiting, most at stake first.
+    // Claims to look at first: rejected and overdue, then answered with a
+    // problem, then waiting, most at stake first.
     rows.sort_by(|a, b| {
         let rank = |r: &ClaimRow| match r.status {
-            "overdue" => 0,
+            "rejected" | "overdue" => 0,
             "waiting" => 2,
             _ => 1,
         };
@@ -899,9 +1496,16 @@ pub fn build(ds: &Dataset, drifts: &[Drift]) -> Matching {
         claims: rows,
         aging,
         unmatched,
-        method: METHOD.into(),
+        acks: acks_loaded.then_some(at),
+        method: if acks_loaded {
+            format!("{METHOD}\n\n{METHOD_ACKS}")
+        } else {
+            METHOD.into()
+        },
     }
 }
+
+const METHOD_ACKS: &str = "Acknowledgments are matched with the claims sent: a 999 by the 837's group and transaction set control numbers (GS06 and ST02), a 277CA by claim number, then by the batch it names (the 837's BHT03), the payer and the charge. A claim whose latest acknowledgment rejects it (a 999 rejecting its batch, or a 277CA in category A3, A4, A6, A7 or A8) never entered the payer's system: it isn't waiting for an answer, and a claim sent again after it is the one waiting, timed from when it was sent. A rejected claim not sent again is listed with the reason, and one waiting with no acknowledgment at all, though acknowledgments cover the day it was sent, is flagged.";
 
 const METHOD: &str = "Each claim sent is matched with the decisions of the same payer on the same claim number, for a date of service within a month of it. Corrected claims (frequency 7) join the claim they replace, and the latest one sent is the one waiting for an answer. Voided claims (frequency 8) are left out.\n\nLines are matched by procedure code and date of service, or by the code billed that a payer reports (SVC06) when it paid a line under another; a line left unmatched beside a decided line of the same day that wasn't sent is taken as paid under that code. A line of an answered claim with no decision on any remittance was left off.\n\nEach payer's time to answer is learned from the claims it has answered in the last year (since a detected slowdown, when there is one): a claim still waiting longer than 95% of answers took, plus a quarter of that (at least a week), is overdue. Corrected claims get their own time, learned the same way from the payer's corrections, else from every payer's, else twice the time for originals, and never shorter than that. A payer with too few answered claims is learned from days to payment in its remittances, counted from the date of service, and a payer with no remittances gets 45 days.";
 
@@ -1111,7 +1715,84 @@ fn outcome(
         lines,
         paid,
         payer_claim_id,
+        decisions,
     }
+}
+
+/// `A7:164:IL` → (`A7`, `164`, `IL`).
+fn status_parts(key: &str) -> (&str, &str, &str) {
+    let mut it = key.split(':');
+    (
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+    )
+}
+
+fn with_article(s: &str) -> String {
+    let vowel = s.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c));
+    // "an NPI", "a member ID".
+    let an = vowel || s.starts_with("NPI");
+    format!("{} {s}", if an { "an" } else { "a" })
+}
+
+/// Why claims were rejected, to follow "rejected N claims for".
+fn reason_phrase(key: &str) -> String {
+    let (cat, code, ent) = status_parts(key);
+    let thing = match code {
+        "164" => "member ID",
+        "29" | "30" | "32" | "33" => "subscriber ID",
+        "562" => "NPI",
+        "128" => "tax ID",
+        "145" => "taxonomy code",
+        "187" => "dates of service",
+        "158" => "date of birth",
+        "454" => "procedure code",
+        "116" => return "being sent to the wrong payer".into(),
+        "54" => return "being duplicates".into(),
+        "400" => return "being out of balance".into(),
+        c => crate::ack::status_text(c).unwrap_or("information"),
+    };
+    let whose = match crate::ack::entity_text(ent) {
+        Some(e) if !thing.starts_with("subscriber") => format!("{e} {thing}"),
+        _ => thing.to_string(),
+    };
+    match cat {
+        "A6" => format!("{} missing", with_article(&whose)),
+        "A7" => with_article(&format!("invalid {whose}")),
+        "A8" => format!("{} that conflicts with other fields", with_article(&whose)),
+        "A4" => "no record of the claim".into(),
+        _ => whose,
+    }
+}
+
+/// What to do about a rejection, ending with how to send the claims again.
+fn reason_fix(key: &str, by: &str, stage: &str) -> String {
+    let (_, code, _) = status_parts(key);
+    let base = match code {
+        "164" | "29" | "30" | "31" | "32" | "33" => format!(
+            "Check each patient's current insurance card, or run an eligibility check (270/271) with {by}, and correct the member ID and name to match what {by} has."
+        ),
+        "562" | "145" | "128" => format!(
+            "Check the provider's NPI, taxonomy and tax ID against their enrollment with {by}, and correct them in your billing system."
+        ),
+        "187" => "Check the dates of service on each claim and correct them.".into(),
+        "116" => {
+            "Check each patient's coverage and send the claim to the payer that covers it.".into()
+        }
+        "54" => {
+            return format!(
+                "Don't send these again: {by} already has them. Check the status of the claims they duplicate instead."
+            );
+        }
+        _ if stage == "not_found" => {
+            format!("{by} says it has no record of these claims, so they were never received.")
+        }
+        _ => format!("Correct what {by}'s 277CA names on each claim."),
+    };
+    format!(
+        "{base} Then send each as a new claim (frequency 1): a rejected claim was never accepted, so it isn't a correction. The filing limit keeps running until {by} accepts it."
+    )
 }
 
 fn find_patterns(
@@ -1120,6 +1801,8 @@ fn find_patterns(
     expects: &[Expect],
     batches: &HashMap<(usize, String, String), (usize, usize)>,
     latest_answered: &[Option<NaiveDate>],
+    acks_loaded: bool,
+    resent_by: &HashMap<(String, String), (usize, Option<NaiveDate>)>,
 ) -> Vec<Pattern> {
     let slot_ix: HashMap<&str, usize> = slots
         .iter()
@@ -1127,6 +1810,7 @@ fn find_patterns(
         .map(|(i, s)| (s.key.as_str(), i))
         .collect();
     let mut out: Vec<Pattern> = Vec::new();
+    let mut out_rest_rejected: Vec<(Pattern, Vec<usize>)> = Vec::new();
     let mut claimed: HashSet<usize> = HashSet::new();
     let range = |rs: &[&ClaimRow]| -> (Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>) {
         (
@@ -1149,6 +1833,89 @@ fn find_patterns(
             )
         }
     };
+
+    // Batches a 999 rejected: none of their claims reached a payer.
+    let mut rejected_batches: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.status == "rejected" && r.ack.as_ref().is_some_and(|a| a.stage == "batch_rejected") {
+            rejected_batches
+                .entry((r.file.clone(), r.batch.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    for ((file, batch), ix) in &rejected_batches {
+        let rs: Vec<&ClaimRow> = ix.iter().map(|&i| &rows[i]).collect();
+        let (since, last, oldest) = range(&rs);
+        let billed: f64 = rs.iter().map(|r| r.billed).sum();
+        let ack = rs[0].ack.clone().unwrap_or_default();
+        let errors: Vec<String> = rs[0]
+            .history
+            .iter()
+            .rev()
+            .find(|st| st.kind == "batch_rejected")
+            .map(|st| st.errors.clone())
+            .unwrap_or_default();
+        let mut payers: Vec<&str> = rs.iter().map(|r| r.payer.as_str()).collect();
+        payers.sort();
+        payers.dedup();
+        let day = since.map(fmt_date).unwrap_or_else(|| "the same day".into());
+        let why = if errors.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", errors_text(&errors))
+        };
+        let hint = if errors.iter().any(|e| e.contains("2010AA")) {
+            "the billing provider's details"
+        } else if errors.iter().any(|e| e.contains("2010BA")) {
+            "the subscriber's details"
+        } else if errors
+            .iter()
+            .any(|e| e.contains("2300") || e.contains("2400"))
+        {
+            "the claim or line it names"
+        } else {
+            "the segment it names"
+        };
+        out.push(Pattern {
+            id: format!("batch-rejected-{}-{}", slug(file), slug(batch)),
+            kind: "batch_rejected",
+            severity: "high",
+            payer_id: String::new(),
+            payer: ack.by.clone(),
+            title: format!(
+                "{} rejected the {} sent on {day}",
+                ack.by,
+                plural(ix.len(), "claim", "claims")
+            ),
+            detail: format!(
+                "Its 999 rejected batch {batch} ({file}) as a whole{why}. None of these claims reached {}, so none is on file with a payer.",
+                match payers.as_slice() {
+                    [one] => one.to_string(),
+                    _ => format!("any of the {} payers", payers.len()),
+                }
+            ),
+            fix: format!(
+                "Correct {hint} in your billing system and send the batch again. The claims were never received, so send them as new claims (frequency 1), not corrections; their filing limits keep running until a payer accepts them."
+            ),
+            claims: ix.len(),
+            lines: rs.iter().map(|r| r.lines.len()).sum(),
+            amount: round2(billed),
+            billed: round2(billed),
+            since,
+            last,
+            oldest_dos: oldest,
+            drift: None,
+            file: Some(file.clone()),
+            batch: Some(batch.clone()),
+            codes: Vec::new(),
+        });
+        let pi = out.len() - 1;
+        for &i in ix {
+            claimed.insert(i);
+            rows[i].pattern = Some(pi);
+        }
+    }
 
     // Batches the payer never answered, while it answered later ones.
     let mut overdue_by_batch: BTreeMap<(usize, String, String), Vec<usize>> = BTreeMap::new();
@@ -1179,6 +1946,66 @@ fn find_patterns(
         let billed: f64 = rs.iter().map(|r| r.billed).sum();
         let day = since.map(fmt_date).unwrap_or_else(|| "the same day".into());
         let waited = rs.iter().map(|r| r.days).min().unwrap_or(0);
+        // Where the acknowledgments say the batch stopped.
+        let acks: Vec<&AckBrief> = rs.iter().filter_map(|r| r.ack.as_ref()).collect();
+        let payer_ok: Vec<&&AckBrief> = acks
+            .iter()
+            .filter(|a| a.by_payer && a.stage == "accepted")
+            .collect();
+        let house = acks
+            .iter()
+            .find(|a| !a.by_payer && matches!(a.stage, "received" | "accepted" | "batch_accepted"));
+        let (stopped, fix) = if !acks_loaded {
+            (
+                String::new(),
+                format!(
+                    "Check the clearinghouse acknowledgments (999 and 277CA) for this batch. If {} never received it, resend the claims as originals with the acceptance report as proof of timely filing; if it did, call with the claim numbers.",
+                    p.name
+                ),
+            )
+        } else if payer_ok.len() == ix.len() {
+            let on = payer_ok.iter().filter_map(|a| a.on).min();
+            (
+                format!(
+                    " {} accepted them for processing{} (277CA), so they are on file with it.",
+                    p.name,
+                    on.map(|d| format!(" on {}", fmt_date(d)))
+                        .unwrap_or_default()
+                ),
+                format!(
+                    "Call {} with its claim numbers from the 277CA, or send a 276 status request: it accepted the claims, so ask why they haven't been decided. The 277CA is your proof of timely filing.",
+                    p.name
+                ),
+            )
+        } else if let Some(h) = house {
+            (
+                format!(
+                    " {} accepted the batch{} and passed it on, but {} never acknowledged receiving {}.",
+                    h.by,
+                    h.on.map(|d| format!(" on {}", fmt_date(d)))
+                        .unwrap_or_default(),
+                    p.name,
+                    if ix.len() == 1 { "it" } else { "them" }
+                ),
+                format!(
+                    "Ask {} to trace the batch to {} with the trace numbers on its 277CA. If {} has no record of it, resend the claims as new claims with that 277CA as proof they were sent on time.",
+                    h.by, p.name, p.name
+                ),
+            )
+        } else if acks.is_empty() {
+            (
+                " No 999 or 277CA came back for it, though they did for the batches around it: it may never have reached the clearinghouse.".to_string(),
+                "Check that the batch was uploaded to the clearinghouse. If it wasn't, send it again; the claims' filing limits are still running.".to_string(),
+            )
+        } else {
+            (
+                String::new(),
+                format!(
+                    "Check the acknowledgments of each claim below. Resend any {} has no record of, with the clearinghouse's acceptance as proof of timely filing.",
+                    p.name
+                ),
+            )
+        };
         out.push(Pattern {
             id: format!("lost-{}-{}", slug(&p.key), slug(batch)),
             kind: "lost_batch",
@@ -1191,16 +2018,13 @@ fn find_patterns(
                 plural(ix.len(), "claim", "claims")
             ),
             detail: format!(
-                "None of the {} in batch {batch} ({file}) has a remittance after {}, while {} has answered claims sent since. It {}.",
+                "None of the {} in batch {batch} ({file}) has a remittance after {}, while {} has answered claims sent since. It {}.{stopped}",
                 plural(ix.len(), "claim", "claims"),
                 plural(waited as usize, "day", "days"),
                 p.name,
                 days_text(e)
             ),
-            fix: format!(
-                "Check the clearinghouse acknowledgments (999 and 277CA) for this batch. If {} never received it, resend the claims as originals with the acceptance report as proof of timely filing; if it did, call with the claim numbers.",
-                p.name
-            ),
+            fix,
             claims: ix.len(),
             lines: rs.iter().map(|r| r.lines.len()).sum(),
             amount: round2(billed),
@@ -1248,6 +2072,30 @@ fn find_patterns(
             format!("{lo} to {hi} days ago")
         };
         let known = p.ds.is_some();
+        let accepted = rs
+            .iter()
+            .filter(|r| {
+                r.ack
+                    .as_ref()
+                    .is_some_and(|a| a.by_payer && a.stage == "accepted")
+            })
+            .count();
+        let ack_note = if !acks_loaded || accepted == 0 {
+            String::new()
+        } else if accepted == ix.len() {
+            format!(
+                " {} accepted {} for processing (277CA) and hasn't decided {} since.",
+                p.name,
+                if ix.len() == 1 { "it" } else { "all of them" },
+                if ix.len() == 1 { "it" } else { "them" }
+            )
+        } else {
+            format!(
+                " {} accepted {} of them for processing (277CA); the others were never acknowledged by it.",
+                p.name,
+                fmt_int(accepted as f64)
+            )
+        };
         let pat = if known {
             Pattern {
                 id: format!("overdue-{}", slug(&p.key)),
@@ -1265,7 +2113,7 @@ fn find_patterns(
                     plural(ix.len(), "claim", "claims")
                 ),
                 detail: format!(
-                    "{} sent {ago}, and {} {}. {}",
+                    "{} sent {ago}, and {} {}. {}{ack_note}",
                     if ix.len() == 1 { "It was" } else { "They were" },
                     p.name,
                     days_text(e),
@@ -1275,12 +2123,20 @@ fn find_patterns(
                         ""
                     }
                 )
-                .trim_end()
+                .replace(".  ", ". ")
+                .trim()
                 .to_string(),
-                fix: format!(
-                    "Check each claim's status with {} (a 276 status request or its portal). Resend the ones it has no record of before the filing limit, with the clearinghouse acceptance report as proof they were sent on time.",
-                    p.name
-                ),
+                fix: if acks_loaded && accepted == ix.len() {
+                    format!(
+                        "Call {} with its claim numbers from the 277CA, or send a 276 status request, and ask when they'll be decided. They're on file, and the 277CA is your proof they were sent on time.",
+                        p.name
+                    )
+                } else {
+                    format!(
+                        "Check each claim's status with {} (a 276 status request or its portal). Resend the ones it has no record of before the filing limit, with the clearinghouse acceptance report as proof they were sent on time.",
+                        p.name
+                    )
+                },
                 claims: ix.len(),
                 lines: rs.iter().map(|r| r.lines.len()).sum(),
                 amount: round2(billed),
@@ -1327,6 +2183,92 @@ fn find_patterns(
             }
         };
         rest.push((pat, ix));
+    }
+
+    // Claims a clearinghouse or payer rejected, not sent again: by who
+    // rejected them and why.
+    let mut refused: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.status != "rejected" || claimed.contains(&i) {
+            continue;
+        }
+        let Some(a) = &r.ack else { continue };
+        if a.stage == "batch_rejected" {
+            continue;
+        }
+        let key = a.codes.first().cloned().unwrap_or(a.stage.to_string());
+        refused.entry((a.by.clone(), key)).or_default().push(i);
+    }
+    for ((by, key), ix) in refused {
+        let rs: Vec<&ClaimRow> = ix.iter().map(|&i| &rows[i]).collect();
+        let (since, last, oldest) = range(&rs);
+        let billed: f64 = rs.iter().map(|r| r.billed).sum();
+        let a = rs[0].ack.clone().unwrap_or_default();
+        let mut payer_ids: Vec<&str> = rs.iter().map(|r| r.payer_id.as_str()).collect();
+        payer_ids.sort();
+        payer_ids.dedup();
+        let (payer_id, payer) = match payer_ids.as_slice() {
+            [one] => (one.to_string(), rs[0].payer.clone()),
+            _ => (String::new(), by.clone()),
+        };
+        let n = ix.len();
+        let title = if a.stage == "not_found" {
+            format!("{by} has no record of {}", plural(n, "claim", "claims"))
+        } else {
+            format!(
+                "{by} rejected {} for {}",
+                plural(n, "claim", "claims"),
+                reason_phrase(&key)
+            )
+        };
+        let reason = a.text.split(". Lines:").next().unwrap_or("").to_string();
+        let resent = resent_by
+            .get(&(by.clone(), key.clone()))
+            .map(|&(k, first)| {
+                format!(
+                    " {by} has rejected {} this way{}; {} {} corrected and sent again.",
+                    plural(n + k, "claim", "claims"),
+                    first
+                        .map(|d| format!(" since {}", fmt_date(d)))
+                        .unwrap_or_default(),
+                    fmt_int(k as f64),
+                    if k == 1 { "was" } else { "were" }
+                )
+            })
+            .unwrap_or_default();
+        out_rest_rejected.push((
+            Pattern {
+                id: format!("rejected-{}-{}", slug(&by), slug(&key)),
+                kind: "rejected",
+                severity: if n >= 5 || billed >= 1000.0 {
+                    "high"
+                } else {
+                    "medium"
+                },
+                payer_id,
+                payer,
+                title,
+                detail: format!(
+                    "{} rejected on {} 277CA with status {key}, “{reason}”, and {} been sent again. A rejected claim never entered {by}'s system, so it won't be paid or denied until it is.{resent}",
+                    if n == 1 { "It was" } else { "Each was" },
+                    if a.by_payer { "its" } else { "a" },
+                    if n == 1 { "hasn't" } else { "none has" },
+                ),
+                fix: reason_fix(&key, &by, a.stage),
+                claims: n,
+                lines: rs.iter().map(|r| r.lines.len()).sum(),
+                amount: round2(billed),
+                billed: round2(billed),
+                since,
+                last,
+                oldest_dos: oldest,
+                drift: None,
+                file: None,
+                batch: None,
+                codes: Vec::new(),
+            },
+            ix,
+        ));
     }
 
     // Lines paid under another code.
@@ -1593,6 +2535,7 @@ fn find_patterns(
     }
 
     // Most serious and most at stake first; slowdowns last.
+    rest.extend(out_rest_rejected);
     rest.extend(recode_pats.into_iter().zip(recode_rows));
     rest.extend(missing_pats);
     let rank = |p: &Pattern| match p.severity {
@@ -1677,7 +2620,7 @@ fn unmatched(ds: &Dataset, groups: &[Group], slots: &[Slot], readj: &[bool]) -> 
 /// Lines for the CSV export: every listed claim's lines.
 pub fn claims_csv(m: &Matching) -> String {
     let mut out = String::from(
-        "payer,payer_id,claim,payer_claim_id,date_of_service,sent_on,status,days,expected_by,line_status,procedure_code,modifiers,units,billed,paid_as,allowed,paid,issue\n",
+        "payer,payer_id,claim,payer_claim_id,date_of_service,sent_on,status,days,expected_by,line_status,procedure_code,modifiers,units,billed,paid_as,allowed,paid,issue,acknowledgment,acknowledged_by,acknowledged_on,acknowledgment_codes\n",
     );
     let field = |s: &str| {
         if s.contains([',', '"', '\n']) {
@@ -1709,6 +2652,12 @@ pub fn claims_csv(m: &Matching) -> String {
                 num(l.allowed),
                 num(l.paid),
                 c.issues.join(" "),
+                c.ack
+                    .as_ref()
+                    .map_or(String::new(), |a| a.stage.to_string()),
+                field(c.ack.as_ref().map_or("", |a| a.by.as_str())),
+                date(c.ack.as_ref().and_then(|a| a.on)),
+                field(&c.ack.as_ref().map_or(String::new(), |a| a.codes.join(" "))),
             ];
             out.push_str(&row.join(","));
             out.push('\n');

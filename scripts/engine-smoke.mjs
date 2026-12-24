@@ -1,7 +1,7 @@
 // Smoke test for the browser engine: load the WebAssembly module the way the
 // dashboard does, feed it files, and check the report it builds.
 //
-//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N] [--expect-underpaid N] [--expect-matching N]
+//   node scripts/engine-smoke.mjs ENGINE.wasm FILE... [--expect-drifts N] [--expect-underpaid N] [--expect-matching N] [--expect-rejected N]
 //   node scripts/engine-smoke.mjs ENGINE.wasm --demo-claims CLAIMS.837
 //
 // With --demo-claims the engine loads the synthetic demo practice itself and
@@ -17,6 +17,8 @@ const underAt = args.indexOf("--expect-underpaid");
 const expectedUnder = underAt >= 0 ? Number(args.splice(underAt, 2)[1]) : null;
 const matchAt = args.indexOf("--expect-matching");
 const expectedMatch = matchAt >= 0 ? Number(args.splice(matchAt, 2)[1]) : null;
+const rejAt = args.indexOf("--expect-rejected");
+const expectedRejected = rejAt >= 0 ? Number(args.splice(rejAt, 2)[1]) : null;
 const claimsAt = args.indexOf("--demo-claims");
 const demoClaims = claimsAt >= 0 ? args.splice(claimsAt, 2)[1] : null;
 const [wasmPath, ...files] = args;
@@ -58,7 +60,7 @@ if (demoClaims) {
   process.exit(0);
 }
 
-const kinds = { 0: "unreadable", 1: "835", 2: "csv", 3: "fee schedule", 4: "claims sent" };
+const kinds = { 0: "unreadable", 1: "835", 2: "csv", 3: "fee schedule", 4: "claims sent", 5: "acknowledgments" };
 const t0 = performance.now();
 for (const f of files) {
   const name = enc.encode(basename(f));
@@ -68,7 +70,7 @@ for (const f of files) {
   const kind = x.pd_add(np, name.length, dp, data.length);
   x.pd_free(np, name.length);
   x.pd_free(dp, data.length);
-  if (files.length <= 5) console.log(`${basename(f)}: ${kinds[kind]}`);
+  if (files.length <= 8) console.log(`${basename(f)}: ${kinds[kind]}`);
   if (!kind) throw new Error(`${f} was not read`);
 }
 const len = x.pd_build(Date.now() / 1000, -new Date().getTimezoneOffset());
@@ -86,8 +88,10 @@ const m = report.matching;
 if (m.ready) {
   const t = m.totals;
   console.log(`claims sent: ${t.sent} matched, ${t.answered} answered, ${t.waiting} waiting, ${t.overdue} overdue`);
-  for (const p of m.patterns) console.log(`  ${p.kind.padEnd(13)} ${p.title}`);
+  if (m.acks) console.log(`acknowledgments: ${m.acks.claims} claims, ${m.acks.accepted_first} accepted the first time, ${m.acks.rejected} rejected and not sent again, ${m.acks.resent} resent`);
+  for (const p of m.patterns) console.log(`  ${p.kind.padEnd(14)} ${p.title}`);
 }
+if (expectedRejected !== null && m.acks?.rejected !== expectedRejected) throw new Error(`expected ${expectedRejected} rejected claims, got ${m.acks ? m.acks.rejected : "no acknowledgments"}`);
 if (expectedMatch !== null && (!m.ready || m.patterns.length !== expectedMatch)) throw new Error(`expected ${expectedMatch} claim matching patterns, got ${m.ready ? m.patterns.length : "no claims sent"}`);
 const a = report.analytics;
 if (!a.ready || !a.months.length) throw new Error("no analytics");

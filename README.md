@@ -28,7 +28,7 @@ And it works out why each payer denies: *"Northwind Health denies 97110 with CO-
 
 Then it checks the claims you're about to send against all of that, before they go out: which lines will be denied, why, how much payment that puts at risk, and the change that clears them.
 
-Once they're sent, it matches every claim (your 837s) with the remittance that answers it, and finds what no remittance shows: the batch a payer never received, the claim that's past the payer's usual time, the line left off a decision, the code paid as a cheaper one. And an analytics page shows how the practice gets paid, month by month and payer by payer.
+Once they're sent, it reads the 999 and 277CA acknowledgments that come back, matches every claim (your 837s) with the remittance that answers it, and finds what no remittance shows: the batch the clearinghouse rejected, the claim a payer rejected that nobody sent again, the batch a payer never received, the claim that's past the payer's usual time, the line left off a decision, the code paid as a cheaper one. And an analytics page shows how the practice gets paid, month by month and payer by payer.
 
 It's a single Rust binary with the dashboard built in. It runs on your machine, needs no database and sends no data anywhere. The same engine is also compiled to WebAssembly, so the [live demo](https://proman2212.github.io/payer-drift/) can read your own files inside the browser tab without uploading them.
 
@@ -168,13 +168,15 @@ The demo practice comes with its fee schedule (`payer-drift demo --contract` wri
 
 ## Claims sent
 
-<img src="docs/claims-dark.webp" alt="Claims sent page: $11.5K overdue on 25 claims, $279.9K waiting on time, 96.7% of 21,316 claims answered in a median 18 days and 87 lines not paid as sent, then a card for the Aurora Health Partners batch of October 13, 2026 that was never answered, with its four claims, the filing limit and the fix" width="100%">
+<img src="docs/claims-dark.webp" alt="Claims sent page: $21.3K rejected on 59 claims not sent again with 99.6% accepted the first time, $11.5K overdue on 25 claims, $259.5K waiting on time, 96.7% of 21,316 claims answered in a median 18 days and 87 lines not paid as sent, then a card for the batch of December 11, 2026 that the clearinghouse's 999 rejected for the billing provider's missing NPI, with its errors and claims" width="100%">
 
-A remittance tells you what a payer decided. It can't tell you what it never decided. Add the 837s you sent (or a claims CSV with the date each was sent) and every claim is matched with the remittances that answer it, by payer, claim number and date of service, with corrections joining the claim they replace:
+A remittance tells you what a payer decided. It can't tell you what it never decided. Add the 837s you sent (or a claims CSV with the date each was sent), and the 999s and 277CAs that came back for them, and every claim is matched with what was said about it, by payer, claim number and date of service, with corrections joining the claim they replace:
 
 | Finding | What it means | In the demo |
 |---|---|---|
-| **Batch never answered** | Every claim sent on one day or in one batch is past its time, while the payer answers claims sent after it | Aurora Health Partners never answered the 4 claims sent on October 13, 2026: $2,282, with 23 days left to file |
+| **Batch rejected (999)** | The clearinghouse's 999 rejected a whole batch, so none of its claims reached a payer | Demo Clearinghouse rejected the 55 claims sent on December 11, 2026: the billing provider's NPI (NM108 and NM109 in loop 2010AA) was missing. $20,236, never resent |
+| **Rejected (277CA)** | A clearinghouse or payer rejected claims on its 277CA, and nobody sent them again | Meridian Mutual rejected 4 claims for an invalid subscriber member ID (A7:164:IL), $1,075; 16 more it rejected the same way were corrected and sent again |
+| **Batch never answered** | Every claim sent on one day or in one batch is past its time, while the payer answers claims sent after it | Aurora Health Partners never answered the 4 claims sent on October 13, 2026: $2,282, with 23 days left to file. The clearinghouse forwarded the batch; Aurora never acknowledged it |
 | **No answer** | Claims past the time the payer takes for 95% of its answers, plus a margin | 25 claims overdue across all six payers, $11,525 billed, oldest first |
 | **Lines left off** | The payer decided the claim but not every line on it | Tidewater Medicaid Plan answered 56 claims without their last line: $4,482 billed with no decision |
 | **Paid as another code** | The remittance names the code billed (SVC06) and pays a different one | Cobalt Life & Health paid 99214 as 99213 on 31 lines, $1,390 less |
@@ -182,13 +184,23 @@ A remittance tells you what a payer decided. It can't tell you what it never dec
 
 - **Each payer's time to answer** is learned from its own answers in the last year, from a detected slowdown on when there is one, and corrected claims get their own time, never shorter than for originals. The table shows the median, where *overdue* starts, and what's waiting and overdue at each payer.
 - **The filing limit** (90 days from the date of service by default, each payer's own under *Filing limits*) is on every claim still waiting, so you know which to resend first and which need proof of timely filing.
-- **Every claim opens** to its lines: what was paid, denied or left off, the code it was paid as, the payer's claim number and the batch it went in.
+- **Every claim opens** to its way so far: each time it was sent, the 999 for its batch, each 277CA (forwarded, accepted, rejected, with the status code and the payer's claim number) and each remittance, then its lines: what was paid, denied or left off and the code it was paid as.
 - *Copy for a status call* writes the claims with their dates, charges, the payer's claim numbers and the lines in question, ready for a call or a 276 status request, and *Export the list* writes it as a CSV. Paid claims with no claim on file (paper claims, another clearinghouse) are listed too, so nothing is matched by guesswork.
 - In the terminal, `payer-drift match --data ./remits --sent ./claims-sent` prints the same, and `--csv FILE` writes the lines of every claim to follow up.
 
-<img src="docs/claims-light.webp" alt="Claims answered, not as sent, filtered to Tidewater Medicaid Plan: one claim opened to show its 99214 line paid and its 73030 line with no decision on any remittance, with a link to the pattern it belongs to" width="100%">
+<img src="docs/claims-light.webp" alt="Claims rejected, not sent again: a Meridian Mutual claim opened to its way so far, sent December 4, 2026, batch accepted by the 999, forwarded by the clearinghouse, rejected by Meridian Mutual the next day with A7:164:IL for an invalid subscriber member ID, and not on file with the payer now" width="100%">
 
-In the demo, 21,316 claims were sent over 20 months: 20,620 answered, 671 waiting on time and 25 overdue, with every planted problem found and nothing else, on every seed in the tests. The demo's 837s come with it (`payer-drift demo --sent` writes them out); only the payer, claim and batch numbers, dates, codes, units and charges are read from them.
+### Acknowledgments: 999 and 277CA
+
+A claim can stop before any payer sees it, and a remittance never says so. The acknowledgments do:
+
+- **The 999** answers each 837 batch: accepted, or rejected with the segment, loop and data element at fault (IK3, IK4). It is matched to the batch by its group and set control numbers, so a rejected batch lists every claim in it, with the errors in words: *NM1 segment 7 in loop 2010AA (billing provider): NM108 and NM109 required data elements missing*.
+- **The 277CA** answers each claim, first from the clearinghouse (received, forwarded to the payer) and then from the payer (accepted for processing with its claim number, or rejected with a status code). It is matched by claim number, batch, payer and charge. Status codes are written out: *A7:164:IL* is *rejected for invalid information: contract or member number (subscriber)*.
+- **Rejections are followed through.** A claim rejected and then sent again is counted as resent, not lost; one rejected and never sent again is listed with the reason, the fix and the filing limit, which keeps running because a rejected claim was never received.
+- **A missing claim says where it stopped.** The lost Aurora batch reads *Demo Clearinghouse accepted the batch on October 13, 2026 and passed it on, but Aurora Health Partners never acknowledged receiving them*: the trace numbers on the clearinghouse's 277CA are what to ask about. A claim the payer accepted and never decided is on file, and its 277CA is the proof it was sent in time.
+- **First-pass acceptance**, claims rejected and resent, and claims a payer accepted that are still waiting are counted on the page and by payer. In the terminal, `payer-drift match --sent ./claims-sent --sent ./acks` prints them with the findings.
+
+In the demo, 21,316 claims were sent over 20 months: 20,617 answered, 615 waiting on time, 25 overdue and 59 rejected and never sent again, 99.6% accepted the first time, with every planted problem found and nothing else, on every seed in the tests. The demo's 837s and acknowledgments come with it (`payer-drift demo --sent` and `payer-drift demo --acks` write them out); only the payer, claim and batch numbers, dates, codes, units, charges and statuses are read from them.
 
 ## Analytics
 
@@ -226,24 +238,25 @@ Open <http://127.0.0.1:7835>. The demo is a fictional orthopedics and PT practic
 
 ## Use your own data
 
-Payer Drift reads four kinds of file, and you can mix them:
+Payer Drift reads five kinds of file, and you can mix them:
 
 | You have | Use |
 |---|---|
 | **835 / ERA files** from your clearinghouse or payer portals | Any of `.835 .edi .era .x12 .txt .dat`, one file or thousands, nested folders are fine |
 | **No 835s**, but your billing system can export payment detail | The **CSV template**: one row per service line ([`examples/template.csv`](examples/template.csv)) |
 | **Your fee schedule**, the rates in your payer contracts | The **fee schedule CSV**: one row per payer, code and rate period ([`examples/contract-template.csv`](examples/contract-template.csv)) |
-| **The claims you sent**, to find the ones never answered | **837P or 837I** files as your clearinghouse accepted them, or the [claims CSV template](examples/claims-template.csv) with a `submitted` column for the date each was sent |
+| **The claims you sent**, to find the ones never answered | **837P or 837I** files as you sent them, or the [claims CSV template](examples/claims-template.csv) with a `submitted` column for the date each was sent |
+| **What came back for them**, to find the ones rejected | **999** and **277CA** files from your clearinghouse and payers, any of `.999 .277 .ack .x12 .edi .txt` |
 
 Claims you are *about* to send go on the **Check claims** page instead: they're checked, not matched. A file added twice (a folder dropped again, a download saved twice) is read once.
 
-<img src="docs/data-dark.webp" alt="Data page: drop 835s or a CSV, or choose a folder; the CSV template with download and a column guide; files are read in the browser and never uploaded" width="100%">
+<img src="docs/data-dark.webp" alt="Data page: drop 835s or a CSV, your fee schedule, the 837s you sent and their 999s and 277CAs, or choose a folder; the CSV template, fee schedule and claims sent, each with a template; files are read in the browser and never uploaded" width="100%">
 
 There are three ways to load them:
 
 1. **In the browser, nothing installed.** Open the [live demo](https://proman2212.github.io/payer-drift/), go to **Data & method** and drop your files or a folder. The engine runs inside the tab as WebAssembly: the files are read on your device and never uploaded. Reload the page to clear them.
 2. **On your computer.** `cargo run --release -- serve --data ./remits` (a folder of 835s, a CSV, or both), or start with `--demo` and drop files on the Data page. They go only to the local server on `127.0.0.1`.
-3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, `payer-drift rules --data payments.csv` the denial rules with their fixes, `payer-drift underpaid --data payments.csv --contract fees.csv` the underpayments, `payer-drift match --data payments.csv --sent ./claims-sent` the claims never answered, and `payer-drift check claims.837 --data payments.csv` checks claims before you send them.
+3. **In a terminal.** `payer-drift scan --data payments.csv` prints the alerts, `payer-drift rules --data payments.csv` the denial rules with their fixes, `payer-drift underpaid --data payments.csv --contract fees.csv` the underpayments, `payer-drift match --data payments.csv --sent ./claims-sent --sent ./acks` the claims rejected or never answered, and `payer-drift check claims.837 --data payments.csv` checks claims before you send them.
 
 Payer Drift needs history to learn from. Around **6 months** of remittances gives a usable baseline; 12 months or more is better. With less, the dashboard shows what it has read and says it is still learning rather than guessing.
 
@@ -376,7 +389,7 @@ On the demo, the five planted rules are found with their exact conditions on eve
 
 Remittances contain PHI. Payer Drift is built to keep it where it is:
 
-- **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export. In an 837, only the payer, claim and batch numbers, dates and service lines are read: names, member IDs, addresses and diagnoses are skipped. Claims being checked aren't kept; claims sent are kept in memory, like remittances, to match them.
+- **It never reads patient names or member IDs.** The NM1\*QC and NM1\*IL segments are skipped by the parser, so they never reach memory, the dashboard or an export. In an 837, only the payer, claim and batch numbers, dates and service lines are read: names, member IDs, addresses and diagnoses are skipped. In a 277CA, only the sender, claim and trace numbers, statuses, dates and charges are read. Claims being checked aren't kept; claims sent are kept in memory, like remittances, to match them.
 - **Everything runs locally.** The server binds to `127.0.0.1` by default and warns if you bind anything else. There is no telemetry, no CDN and no external request: fonts, scripts and styles are compiled into the binary.
 - **Minimal storage.** Remittance data lives in memory for the life of the process. The only file it writes on its own is the worklist (statuses, assignees and notes, keyed by claim number) when you work denials on your own data; `--no-save` keeps that in the browser instead. Notes are whatever you type, so treat the file like your other billing records. Nothing else is written unless you ask for an `export`.
 - **The local server only answers its own page.** It refuses requests whose Host isn't `127.0.0.1`, `localhost` or `[::1]` (so a website can't reach it through DNS rebinding), and changes must come from the same origin as JSON.
@@ -392,7 +405,7 @@ Claim numbers and payer claim numbers do appear in the evidence tables, since th
 - **Worklist**: every denial with its cause, team, deadline, likely recovery and outcome, and a panel to work it (above).
 - **Rules**: why each payer denies, with the evidence, the fix, payments at stake and links to the matching denials (above).
 - **Underpayments**: paid lines held to your contract or the payer's usual rate, grouped by cause, with the claims to send back and the request to send with them (above).
-- **Claims sent**: every claim sent matched with its answer, the batches and claims never answered, lines left off or paid as another code, each payer's time to answer and the filing limit on what's waiting (above).
+- **Claims sent**: every claim sent matched with its acknowledgments and its answer, the batches and claims rejected or never answered, lines left off or paid as another code, each claim's way from sending to a decision, each payer's time to answer and the filing limit on what's waiting (above).
 - **Check claims**: drop an 837 or a claims CSV, or type one claim, and see which lines will be denied, why, the payment at risk and the fix (above).
 - **Analytics**: paid, clean claim and denial rates, days to pay and recoveries by month, payer and code, against the months before (above).
 - **Payers**: each payer's learned fingerprint (denial rate, days to pay, paid to billed, payment rhythm and method) and a stability score.
@@ -408,21 +421,21 @@ payer-drift serve   [--data PATH ...] [--demo] [--host 127.0.0.1] [--port 7835] 
 payer-drift scan    [--data PATH ...] [--demo] [--json]
 payer-drift rules   [--data PATH ...] [--demo] [--json]   # why each payer denies, and the fix
 payer-drift underpaid [--data PATH ...] [--contract FILE ...] [--all] [--json] [--csv FILE]  # paid below the contract
-payer-drift match   [--data PATH ...] [--sent FILE ...] [--all] [--json] [--csv FILE]  # claims sent, never answered
+payer-drift match   [--data PATH ...] [--sent FILE ...] [--all] [--json] [--csv FILE]  # claims sent, rejected or never answered
 payer-drift check   [CLAIMS ...] [--data PATH ...] [--all] [--json] [--strict]  # claims to send, before you send them
 payer-drift export  [--data PATH ...] [--demo] [--out payer-drift-report.html]
-payer-drift demo    [--out demo-835] [--csv | --claims | --contract | --sent]  # the synthetic practice as .835 files or one CSV, its next batch as an 837, its fee schedule, or every claim it sent
+payer-drift demo    [--out demo-835] [--csv | --claims | --contract | --sent | --acks]  # the synthetic practice as .835 files or one CSV, its next batch as an 837, its fee schedule, every claim it sent, or their 999s and 277CAs
 payer-drift convert --data PATH [--out remittance-lines.csv]  # 835s to the CSV template
 payer-drift template [--out payer-drift-template.csv] [--claims | --contract]  # a template with example rows: remittances, claims to check or a fee schedule
 ```
 
-`--data` takes files or folders, 835s, CSVs, fee schedules and claims sent alike, and can be repeated. `underpaid --contract` adds fee schedules and `match --sent` claims sent (with the demo, in place of its own). `check` takes the claims to check as arguments (837P, 837I or claims CSVs); without any, it checks the demo practice's next batch.
+`--data` takes files or folders, 835s, CSVs, fee schedules, claims sent and acknowledgments alike, and can be repeated. `underpaid --contract` adds fee schedules and `match --sent` claims sent and their 999s and 277CAs (with the demo, in place of its own). `check` takes the claims to check as arguments (837P, 837I or claims CSVs); without any, it checks the demo practice's next batch.
 
 Without `--data`, commands use the synthetic demo practice.
 
 `serve` saves the worklist to `payer-drift-worklist.json` in the current folder once your own files are loaded. `--worklist FILE` saves somewhere else (for the demo too), and `--no-save` keeps it in the browser only.
 
-The server also exposes `GET /api/report` (the full report as JSON, worklist, rules, underpayments, claims matching and analytics included), `POST /api/ingest?name=FILE` (raw 835, CSV, fee schedule or 837 of claims sent), `POST /api/check` (claims to check, as JSON `[{"name": "FILE", "text": "..."}]`), `GET` and `POST /api/worklist` (saved statuses, assignees, notes, appeal windows and filing limits; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
+The server also exposes `GET /api/report` (the full report as JSON, worklist, rules, underpayments, claims matching and analytics included), `POST /api/ingest?name=FILE` (raw 835, CSV, fee schedule, 837 of claims sent, 999 or 277CA), `POST /api/check` (claims to check, as JSON `[{"name": "FILE", "text": "..."}]`), `GET` and `POST /api/worklist` (saved statuses, assignees, notes, appeal windows and filing limits; post `{"items": {"KEY": {...} | null}, "settings": {...}}` as JSON) and `GET /healthz`.
 
 ## Project layout
 
@@ -431,7 +444,7 @@ src/
   x12.rs       X12 tokenizer: ISA delimiter detection, segments, components
   era.rs       835 parser into remittances, claims, services and adjustments
   csv.rs       CSV template: column guide, header aliases, parser and 835-to-CSV writer
-  ingest.rs    File discovery and format sniffing (835, CSV, fee schedule or claims sent), duplicates read once
+  ingest.rs    File discovery and format sniffing (835, CSV, fee schedule, claims sent or acknowledgments), duplicates read once
   model.rs     Normalized dataset: interned payers and codes, one row per service line
   stats.rs     Change-point math: Bernoulli and Gaussian splits, segmentation, p-values
   detect.rs    Drift detection, episodes, rollup, sizing, explanations
@@ -442,7 +455,8 @@ src/
   underpay.rs  Underpayments: each paid line against the contract or the payer's usual rate, grouped by cause
   claims.rs    Claims to send: 837P/837I and claims CSV reader, 837 writer for the demo
   check.rs     Claim check: each line against rules, drifts, history and fee schedules
-  matching.rs  Claims sent matched with their answers: time to answer per payer, lost batches, lines left off or recoded
+  ack.rs       999 and 277CA reader: batch syntax errors, claim statuses and their meaning
+  matching.rs  Claims sent matched with their acknowledgments and answers: rejections, time to answer per payer, lost batches, lines left off or recoded
   analytics.rs Monthly aggregates per payer: paid, clean and denial rates, days to pay, causes and codes
   workstate.rs Saved statuses, assignees, notes, appeal windows and filing limits
   codes.rs     CARC, RARC and procedure descriptions, denial causes and the action playbooks
@@ -467,7 +481,7 @@ cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, that rule mining finds the five planted payer rules with their exact conditions and nothing else, that the underpayment check finds the four planted underpayments (against the fee schedule, and against usual rates without it), every Meridian and Aurora line paid at the wrong rate and every line Cobalt paid as another code, and nothing else, that the claim check flags every planted problem in the sample 837 batch (each rule, the duplicate, the resend, the new code and the unknown payer) and clears the corrected claim, that claims matching finds the lost batch, exactly the planted unanswered claims, Tidewater's missing lines and Cobalt's recoded lines on three seeds and nothing else, and that the analytics add up to the remittances.
+The end-to-end tests in [`tests/demo.rs`](tests/demo.rs) generate the demo practice from four seeds and check that every planted change is found near its true date and nothing else is flagged, that the worklist tracks paid and re-denied resubmissions and links denials to the drift that caused them, that rule mining finds the five planted payer rules with their exact conditions and nothing else, that the underpayment check finds the four planted underpayments (against the fee schedule, and against usual rates without it), every Meridian and Aurora line paid at the wrong rate and every line Cobalt paid as another code, and nothing else, that the claim check flags every planted problem in the sample 837 batch (each rule, the duplicate, the resend, the new code and the unknown payer) and clears the corrected claim, that claims matching finds the batch the 999 rejected, exactly the claims Meridian rejected and never resent (and counts the ones resent), the lost batch the clearinghouse forwarded but Aurora never acknowledged, exactly the planted unanswered claims, each accepted by its payer, Tidewater's missing lines and Cobalt's recoded lines on three seeds and nothing else, and that the analytics add up to the remittances.
 
 The UI is plain ES modules and CSS in [`ui/`](ui), compiled into the binary with `include_str!`. Edit and `cargo run` again; there is no JavaScript toolchain.
 
