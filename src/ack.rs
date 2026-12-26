@@ -139,11 +139,15 @@ pub enum Stage {
 
 pub fn stage_of(category: &str) -> Option<Stage> {
     let c = category.trim().to_ascii_uppercase();
+    // The claim status category codes (x12.org/codes): DR are the same
+    // acknowledgments for data reporting; X0 is only a supplemental message.
     Some(match c.as_str() {
-        "A0" | "A1" => Stage::Received,
-        "A2" | "A5" => Stage::Accepted,
-        "A3" | "A6" | "A7" | "A8" => Stage::Rejected,
-        "A4" => Stage::NotFound,
+        "A0" | "A1" | "DR01" => Stage::Received,
+        "A2" | "A5" | "DR02" | "DR08" => Stage::Accepted,
+        "A3" | "A6" | "A7" | "A8" | "DR03" | "DR05" | "DR06" | "DR07" => Stage::Rejected,
+        // Finalized, but the payer cannot process it: not on file to be paid.
+        "F5" => Stage::Rejected,
+        "A4" | "DR04" | "D0" => Stage::NotFound,
         _ if c.starts_with('E') => Stage::Error,
         _ if c.starts_with('P') || c.starts_with('F') || c.starts_with('R') => Stage::Accepted,
         _ => return None,
@@ -642,14 +646,37 @@ pub fn category_text(code: &str) -> &'static str {
         "A6" => "Rejected for missing information",
         "A7" => "Rejected for invalid information",
         "A8" => "Rejected for a relational field in error",
-        "P0" | "P1" | "P2" | "P3" | "P4" | "P5" => "Pending",
+        "DR01" => "Received for data reporting, not yet accepted",
+        "DR02" => "Accepted for data reporting",
+        "DR03" => "Rejected for data reporting as unprocessable",
+        "DR04" => "Not found in data reporting",
+        "DR05" => "Rejected for data reporting for missing information",
+        "DR06" => "Rejected for data reporting for invalid information",
+        "DR07" => "Rejected for data reporting for a relational field in error",
+        "DR08" => "Accepted for data reporting with a warning",
+        "D0" => "Data search unsuccessful",
+        "P0" | "P1" => "Pending",
+        "P2" => "Pending payer review",
+        "P3" => "Pending information requested from the provider",
+        "P4" => "Pending information requested from the patient",
+        "P5" => "Pending: payer administrative or system hold",
         "F0" => "Finalized",
         "F1" => "Finalized: paid",
         "F2" => "Finalized: denied",
-        "F3" | "F3F" | "F3N" => "Finalized: revised",
+        "F3" => "Finalized: revised",
+        "F3F" => "Finalized: forwarded to the next payer",
+        "F3N" => "Finalized: not forwarded",
         "F4" => "Finalized: no payment forthcoming",
+        "F5" => "Finalized: cannot process",
+        "RQ" => "General question",
         c if c.starts_with('R') => "Additional information requested",
-        c if c.starts_with('E') => "No response possible",
+        "E0" => "Response not possible: error in the submitted data",
+        "E1" => "Response not possible: system status",
+        "E2" => "Information holder not responding; resubmit later",
+        "E3" => "Correction required: relational fields in error",
+        "E4" => "Trading partner requirement not met: data correction required",
+        c if c.starts_with('E') => "Response not possible",
+        "X0" => "Supplemental message",
         _ => "Status",
     }
 }
@@ -785,5 +812,40 @@ SE*20*0001~GE*1*777~IEA*1*000000777~";
         assert_eq!(bad.dos, NaiveDate::from_ymd_opt(2026, 10, 30));
         // An 837 isn't an acknowledgment.
         assert!(!is_ack(include_str!("../examples/claims-sample.837")));
+    }
+
+    #[test]
+    fn categories_follow_the_x12_code_list() {
+        use Stage::*;
+        for (code, stage) in [
+            ("A0", Some(Received)),
+            ("A1", Some(Received)),
+            ("A2", Some(Accepted)),
+            ("A3", Some(Rejected)),
+            ("A4", Some(NotFound)),
+            ("A5", Some(Accepted)),
+            ("A6", Some(Rejected)),
+            ("A7", Some(Rejected)),
+            ("A8", Some(Rejected)),
+            ("DR01", Some(Received)),
+            ("DR02", Some(Accepted)),
+            ("DR04", Some(NotFound)),
+            ("DR06", Some(Rejected)),
+            ("DR08", Some(Accepted)),
+            ("D0", Some(NotFound)),
+            ("P2", Some(Accepted)),
+            ("F3F", Some(Accepted)),
+            ("F5", Some(Rejected)),
+            ("R1", Some(Accepted)),
+            ("E2", Some(Error)),
+            ("X0", None),
+        ] {
+            assert_eq!(stage_of(code), stage, "{code}");
+        }
+        assert_eq!(category_text("F3N"), "Finalized: not forwarded");
+        assert_eq!(
+            category_text("E0"),
+            "Response not possible: error in the submitted data"
+        );
     }
 }
