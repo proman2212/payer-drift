@@ -56,7 +56,7 @@ if (demoClaims) {
   console.log(`demo practice: ${n} files; ${s.claims} claims checked in ${ms} ms: ${s.fix} likely denied, ${s.risk} at risk, ${s.review} to review, ${s.clear} clear`);
   for (const g of s.groups) console.log(`  ${g.severity.padEnd(5)} ${g.claims} × ${g.title}`);
   const got = [s.claims, s.fix, s.risk, s.review, s.clear].join("/");
-  if (got !== "23/6/1/2/14") throw new Error(`expected 23/6/1/2/14 claims (all/fix/risk/review/clear), got ${got}`);
+  if (got !== "27/8/1/3/15") throw new Error(`expected 27/8/1/3/15 claims (all/fix/risk/review/clear), got ${got}`);
   process.exit(0);
 }
 

@@ -263,7 +263,7 @@ fn claim_check_flags_each_planted_problem_in_the_sample_batch() {
         let s = &res.summary;
         assert_eq!(
             (s.claims, s.fix, s.risk, s.review, s.clear),
-            (23, 6, 1, 2, 14),
+            (27, 8, 1, 3, 15),
             "seed {seed}: {:#?}",
             s.groups
         );
@@ -314,6 +314,67 @@ fn claim_check_flags_each_planted_problem_in_the_sample_batch() {
         );
         assert!(only("unknown_payer").payer_id.is_none());
         assert_eq!(only("new_code").payer_id.as_deref(), Some("SMMT7"));
+        // What the 999s and 277CAs said about claims already sent.
+        let ack = |kind: &str| -> (
+            &payer_drift::check::ClaimCheck,
+            &payer_drift::check::Finding,
+        ) {
+            let c = only(kind);
+            let f = findings(c).into_iter().find(|f| f.kind == kind).unwrap();
+            let row = rep
+                .matching
+                .claims
+                .iter()
+                .find(|r| Some(&r.key) == f.sent.as_ref())
+                .unwrap_or_else(|| panic!("seed {seed}: {kind} links to its claim sent"));
+            assert_eq!(row.id, c.id);
+            (c, f)
+        };
+        // A claim Meridian rejected, corrected as a replacement: nothing is
+        // on file to replace, so it must go as a new claim.
+        let (c, f) = ack("replaces_rejected");
+        assert_eq!(
+            (
+                c.payer_id.as_deref(),
+                c.frequency.as_str(),
+                c.status,
+                f.severity
+            ),
+            (Some("MRDN1"), "7", "fix", "fix")
+        );
+        assert!(f.detail.contains("A7:164:IL"), "{}", f.detail);
+        assert!(f.action.contains("frequency code 1"));
+        // From the batch the 999 rejected, sent again: right, once fixed.
+        let (c, f) = ack("was_rejected");
+        assert_eq!(
+            (c.frequency.as_str(), c.status, f.severity),
+            ("1", "review", "note")
+        );
+        assert!(f.detail.contains("NM108 and NM109"), "{}", f.detail);
+        // Accepted by Tidewater and still being decided: a duplicate.
+        let (c, f) = ack("in_process");
+        assert_eq!(
+            (
+                c.payer_id.as_deref(),
+                c.status,
+                f.severity,
+                f.carc.as_deref()
+            ),
+            (Some("TDWMC"), "fix", "fix", Some("CO-18"))
+        );
+        // From Aurora's lost batch, never acknowledged: sending it again is
+        // right.
+        let (c, f) = ack("unacknowledged");
+        assert_eq!(
+            (c.payer_id.as_deref(), c.status, f.severity),
+            (Some("AURHP"), "clear", "info")
+        );
+        // The Meridian correction names the payer's claim number.
+        assert!(
+            res.claims
+                .iter()
+                .all(|c| findings(c).iter().all(|f| f.kind != "payer_ref"))
+        );
         // Meridian's change is explained by its rule, so 97110 without
         // 97140 is not flagged.
         assert!(
@@ -346,6 +407,148 @@ fn claim_check_reads_the_csv_template() {
         NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
     );
     assert!(res.claims.is_empty() && !res.files[0].warnings.is_empty());
+}
+
+#[test]
+fn claim_check_reads_the_acknowledgments_of_claims_sent() {
+    use payer_drift::check::Learned;
+    use payer_drift::matching::ClaimRow;
+    let ds = payer_drift::synth::demo_dataset(835);
+    let rep = payer_drift::report::build(&ds, &Config::default());
+    let learned = Learned::new(&ds, &rep);
+    let rows = &rep.matching.claims;
+    let icn = |r: &ClaimRow| {
+        r.ack
+            .as_ref()
+            .map_or(String::new(), |a| a.payer_claim_id.clone())
+    };
+    let payer_ok = |r: &ClaimRow| {
+        r.ack
+            .as_ref()
+            .is_some_and(|a| a.by_payer && a.stage == "accepted")
+    };
+    let accepted = rows
+        .iter()
+        .find(|r| r.status == "waiting" && r.submissions == 1 && payer_ok(r) && !icn(r).is_empty())
+        .expect("a claim the payer accepted and is deciding");
+    let unconfirmed = rows
+        .iter()
+        .find(|r| {
+            r.status == "overdue"
+                && r.submissions == 1
+                && r.ack.as_ref().is_none_or(|a| !a.by_payer)
+        })
+        .expect("a claim the payer never acknowledged");
+    let rejected = rows
+        .iter()
+        .find(|r| r.status == "rejected")
+        .expect("a claim rejected");
+    // A claim sent again as itself: its first line, with a frequency code
+    // and a payer claim number.
+    let line = |r: &ClaimRow, freq: &str, icn: &str| {
+        let l = &r.lines[0];
+        format!(
+            "{},{},{},{},{},{},{},{:.2},{freq},{icn}\n",
+            r.id,
+            r.payer,
+            r.payer_id,
+            l.dos.map(|d| d.to_string()).unwrap_or_default(),
+            l.code,
+            l.mods.replace(':', " "),
+            l.units,
+            l.billed
+        )
+    };
+    let check = |r: &ClaimRow, freq: &str, icn: &str| {
+        let csv = format!(
+            "claim_id,payer_name,payer_id,date_of_service,procedure_code,modifiers,units,billed,frequency,payer_claim_number\n{}",
+            line(r, freq, icn)
+        );
+        let res = learned.check(
+            &[("claims.csv", &csv)],
+            NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        );
+        let c = res.claims.into_iter().next().unwrap();
+        let fs: Vec<(String, &'static str, String)> = c
+            .findings
+            .iter()
+            .filter(|f| f.sent.is_some())
+            .map(|f| (f.kind.to_string(), f.severity, f.key.clone()))
+            .collect();
+        fs
+    };
+    let has = |fs: &[(String, &str, String)], key: &str, sev: &str| {
+        fs.iter().any(|(_, s, k)| k == key && *s == sev)
+    };
+
+    // Accepted and still being decided.
+    let fs = check(accepted, "1", "");
+    assert!(has(&fs, "in_process", "fix"), "{fs:?}");
+    let fs = check(accepted, "7", &icn(accepted));
+    assert!(
+        fs.iter().any(|(k, s, _)| k == "replaces" && *s == "info"),
+        "{fs:?}"
+    );
+    assert!(!fs.iter().any(|(k, ..)| k == "payer_ref"), "{fs:?}");
+    let fs = check(accepted, "7", "XX000000");
+    assert!(has(&fs, "payer_ref_mismatch", "fix"), "{fs:?}");
+    let fs = check(accepted, "7", "");
+    assert!(has(&fs, "payer_ref", "risk"), "{fs:?}");
+
+    // Sent, and never acknowledged by the payer: sending it again is right,
+    // correcting it isn't.
+    let fs = check(unconfirmed, "1", "");
+    assert!(has(&fs, "unacknowledged", "info"), "{fs:?}");
+    let fs = check(unconfirmed, "7", "");
+    assert!(has(&fs, "replaces_unconfirmed", "risk"), "{fs:?}");
+
+    // Rejected: a void has nothing to cancel either.
+    let fs = check(rejected, "8", "");
+    assert!(has(&fs, "replaces_rejected", "fix"), "{fs:?}");
+    assert!(!fs.iter().any(|(k, ..)| k == "payer_ref"), "{fs:?}");
+    let fs = check(rejected, "1", "");
+    assert!(has(&fs, "was_rejected", "note"), "{fs:?}");
+
+    // Without acknowledgments, a claim sent and still on time.
+    let mut bare = ds.clone();
+    bare.acks.clear();
+    bare.batch_acks.clear();
+    let rep2 = payer_drift::report::build(&bare, &Config::default());
+    let learned2 = Learned::new(&bare, &rep2);
+    let w = rep2
+        .matching
+        .claims
+        .iter()
+        .find(|r| r.status == "waiting" && r.submissions == 1)
+        .expect("a claim waiting");
+    let csv = format!(
+        "claim_id,payer_name,payer_id,date_of_service,procedure_code,modifiers,units,billed,frequency,payer_claim_number\n{}",
+        line(w, "1", "")
+    );
+    let res = learned2.check(
+        &[("claims.csv", &csv)],
+        NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+    );
+    assert!(
+        res.claims[0]
+            .findings
+            .iter()
+            .any(|f| f.key == "in_process_waiting" && f.severity == "risk"),
+        "{:?}",
+        res.claims[0].findings
+    );
+    assert!(!res.learned.acks);
+
+    // Another visit under the same claim number is another claim.
+    let csv = format!(
+        "claim_id,payer_name,payer_id,date_of_service,procedure_code,units,billed\n{},{},{},2026-12-17,99499,1,10.00\n",
+        rejected.id, rejected.payer, rejected.payer_id
+    );
+    let res = learned.check(
+        &[("claims.csv", &csv)],
+        NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+    );
+    assert!(res.claims[0].findings.iter().all(|f| f.sent.is_none()));
 }
 
 fn underpaid(ds: &payer_drift::model::Dataset) -> payer_drift::underpay::Underpaid {

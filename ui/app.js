@@ -4098,7 +4098,7 @@ async function checkSample(ui) {
     const res = await runCheck([{ name: "demo-claims.837", text: `${text}\n` }]);
     if (ui) ui.progress.style.width = "100%";
     checkDone(res, null);
-    if (ui) ui.status.textContent = "Showing the demo practice’s next batch: 23 claims dated the week after its last remittance.";
+    if (ui) ui.status.textContent = "Showing the demo practice’s next batch: 27 claims dated the week after its last remittance.";
   } catch (err) {
     if (ui) ui.status.textContent = `Couldn’t check the sample: ${err.message || err}`;
   } finally {
@@ -4130,12 +4130,12 @@ function checkPage() {
         {},
         el("span", { class: "eyebrow" }, icon("shield", "i sm"), "Claim check"),
         el("h1", {}, "Catch denials ", el("em", {}, "before"), " you send."),
-        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Fix them while they’re still drafts."),
+        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Claims already sent are checked against their 999s and 277CAs too. Fix them while they’re still drafts."),
         el(
           "p",
           { class: "source-line" },
           icon(server ? "database" : "lock", "i sm"),
-          `${server ? "Checked by payer-drift on this computer" : "Checked in this browser"} against ${plural(ruleList().length, "payer rule")} and ${plural(changeCount(), "recent change")}`,
+          `${server ? "Checked by payer-drift on this computer" : "Checked in this browser"} against ${plural(ruleList().length, "payer rule")}, ${plural(changeCount(), "recent change")}${openSent() ? ` and ${plural(openSent(), "claim")} sent still open` : ""}`,
           r.meta.synthetic ? ` · the demo is dated ${fmtDate(r.meta.last_date, "long")}, the end of its data` : "",
         ),
       ),
@@ -4335,6 +4335,7 @@ function findingNode(f, { compact = false } = {}) {
     f.rule ? el("a", { href: `#/rules/${encodeURIComponent(f.rule)}` }, icon("flask", "i xs"), "See the rule") : null,
     f.drift && f.kind !== "rule" ? el("a", { href: `#/drift/${encodeURIComponent(f.drift)}` }, icon("activity", "i xs"), "See the change") : null,
     f.worklist ? el("a", { href: `#/worklist/${encodeURIComponent(f.worklist)}` }, icon("table", "i xs"), "Open the denial") : null,
+    f.sent && msClaim(f.sent) ? el("a", { href: `#/claims/${encodeURIComponent(f.sent)}` }, icon("file", "i xs"), "See it in Claims sent") : null,
   ].filter(Boolean);
   return el(
     "div",
@@ -4350,6 +4351,20 @@ function findingNode(f, { compact = false } = {}) {
       links.length ? el("p", { class: "f-links" }, ...links) : null,
     ),
   );
+}
+
+// Claims sent and not settled: waiting, overdue, or rejected.
+const openSent = () => (matching()?.ready ? matching().claims.filter((c) => ["waiting", "overdue", "rejected"].includes(c.status) || c.issues.includes("rejected")).length : 0);
+
+// A claim sent, by its key: what #/claims/KEY links to from a claim check.
+const msClaim = (key) => matching()?.claims.find((x) => x.key === key) || null;
+
+// Arriving at #/claims/KEY: that claim alone, opened on its way so far. Once
+// per arrival, so filters changed afterwards stay.
+function msRouteToClaim(key) {
+  const c = msClaim(key);
+  if (!c || state.ms.routed === key) return;
+  state.ms = { ...msDefaults(), view: "all", q: c.id, open: new Set([key]), routed: key };
 }
 
 function checkFiltered() {
@@ -4694,6 +4709,10 @@ function msDefaultView() {
 
 function claimsPage(route) {
   const m = matching();
+  // Arriving from a claim check link filters to its claim; arriving
+  // without one after that starts from the page's own view again.
+  if (route.id) msRouteToClaim(route.id);
+  else if (state.ms.routed) state.ms = msDefaults();
   const page = el("main", { class: "page", id: "main" });
   const head = el("div", { class: "btn-row" });
   const t = m?.totals;
@@ -4918,6 +4937,14 @@ function showMsPatternClaims(i) {
 
 function focusMsPattern(id) {
   const card = msRefs?.listHost?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  const row = card ? null : msRefs?.tableHost?.querySelector(`[data-key="${CSS.escape(id)}"]`);
+  if (row) {
+    // Below the sticky header, with the toolbar above it in view.
+    const y = row.getBoundingClientRect().top + window.scrollY - 250;
+    window.scrollTo({ top: Math.max(0, y), behavior: state.reduceMotion ? "auto" : "smooth" });
+    row.focus({ preventScroll: true });
+    return;
+  }
   if (!card) return;
   card.scrollIntoView({ block: "start", behavior: state.reduceMotion ? "auto" : "smooth" });
   card.classList.add("flash");
@@ -6182,7 +6209,7 @@ window.addEventListener("hashchange", () => {
     focusPattern(route.id);
     return;
   }
-  if (route.name === "claims" && route.id && msRefs?.listHost && document.body.contains(msRefs.page)) {
+  if (route.name === "claims" && route.id && !msClaim(route.id) && msRefs?.listHost && document.body.contains(msRefs.page)) {
     focusMsPattern(route.id);
     return;
   }

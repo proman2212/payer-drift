@@ -1706,6 +1706,73 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
     if let Some(i) = pick("CBLT2", &|ls| ls.iter().any(|l| reason(l, "CO-197"))) {
         out.push(copy(i, "1", false));
     }
+
+    // Claims already sent, as their acknowledgments left them: each is the
+    // latest sent that fits.
+    let m = crate::matching::build(ds, &[]);
+    let sent = |fits: &dyn Fn(&crate::matching::ClaimRow) -> bool| {
+        m.claims
+            .iter()
+            .filter(|r| fits(r))
+            .max_by(|a, b| (a.sent_on, &a.key).cmp(&(b.sent_on, &b.key)))
+    };
+    let resend = |r: &crate::matching::ClaimRow, freq: &str| ClaimIn {
+        id: r.id.clone(),
+        payer_name: payer_name(&r.payer_id),
+        payer_id: r.payer_id.clone(),
+        frequency: freq.into(),
+        original_ref: String::new(),
+        lines: r
+            .lines
+            .iter()
+            .map(|l| LineIn {
+                code: l.code.clone(),
+                mods: l
+                    .mods
+                    .split(':')
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                units: l.units,
+                billed: l.billed,
+                dos: l.dos,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let stage =
+        |r: &crate::matching::ClaimRow, st: &str| r.ack.as_ref().is_some_and(|a| a.stage == st);
+    // Meridian rejected it for an invalid member ID; the fix went out as a
+    // correction, though there is nothing on file to correct.
+    if let Some(r) =
+        sent(&|r| r.payer_id == "MRDN1" && r.status == "rejected" && stage(r, "rejected"))
+    {
+        out.insert(6, resend(r, "7"));
+    }
+    // From the batch the 999 rejected, sent again as a new claim.
+    if let Some(r) = sent(&|r| r.status == "rejected" && stage(r, "batch_rejected")) {
+        out.insert(10, resend(r, "1"));
+    }
+    // Tidewater accepted it and is still deciding it; a second copy is
+    // about to go out.
+    if let Some(r) = sent(&|r| {
+        r.payer_id == "TDWMC"
+            && r.status == "waiting"
+            && r.submissions == 1
+            && r.ack
+                .as_ref()
+                .is_some_and(|a| a.by_payer && a.stage == "accepted")
+    }) {
+        out.insert(15, resend(r, "1"));
+    }
+    // From the Aurora batch lost on its way to the payer, sent again.
+    if let Some(r) = sent(&|r| {
+        r.payer_id == "AURHP"
+            && r.status == "overdue"
+            && !r.ack.as_ref().is_some_and(|a| a.by_payer)
+    }) {
+        out.push(resend(r, "1"));
+    }
     out
 }
 

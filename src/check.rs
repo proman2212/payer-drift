@@ -4,7 +4,10 @@
 //!
 //! A line is flagged when it matches a mined denial rule, when the payer
 //! recently began denying its code, when the claim was already paid or
-//! denied, or when there is nothing learned to check it against. Each line
+//! denied, or when there is nothing learned to check it against. A claim
+//! already sent is checked against its 999 and 277CA acknowledgments: a
+//! correction of a claim the payer rejected, a second copy of one it is
+//! still deciding, a resend of a rejection. Each line
 //! is valued at the payer's recent allowed amount, so the dollars at risk
 //! are what the practice would actually lose.
 
@@ -55,6 +58,24 @@ struct Prior {
     worklist: Option<String>,
 }
 
+/// A claim sent and not settled, from matching the claims sent with their
+/// acknowledgments and remittances: waiting, overdue or rejected.
+struct Sent {
+    /// The claims-sent row, for a link.
+    key: String,
+    /// `waiting`, `overdue` or `rejected`; or how it was answered, when a
+    /// correction sent after the answer was rejected.
+    status: &'static str,
+    /// A correction sent after the claim was answered was rejected.
+    correction_rejected: bool,
+    sent_on: Option<NaiveDate>,
+    expected_by: Option<NaiveDate>,
+    days: i64,
+    payer_claim_id: String,
+    ack: Option<crate::matching::AckBrief>,
+    services: Vec<(String, Option<NaiveDate>)>,
+}
+
 /// What the check needs from the learned data. It owns its copy so a server
 /// or the browser engine can keep it and check batch after batch.
 pub struct Learned {
@@ -65,6 +86,10 @@ pub struct Learned {
     payers: Vec<PayerInfo>,
     codes: HashMap<(usize, String), CodeStats>,
     history: HashMap<(usize, String), Vec<Prior>>,
+    /// Claims sent and not settled, by payer ID (upper case) and claim number.
+    sent: HashMap<(String, String), Sent>,
+    /// Whether any 999s or 277CAs were loaded.
+    acks: bool,
     rules: Vec<Rule>,
     drifts: Vec<Drift>,
     /// Contracted rates, which value a line before the payer's history.
@@ -201,6 +226,29 @@ impl Learned {
             });
         }
 
+        // Claims sent that aren't settled, with their acknowledgments.
+        let mut sent: HashMap<(String, String), Sent> = HashMap::new();
+        for r in &rep.matching.claims {
+            let correction_rejected = r.issues.contains(&"rejected") && r.status != "rejected";
+            if !matches!(r.status, "waiting" | "overdue" | "rejected") && !correction_rejected {
+                continue;
+            }
+            sent.insert(
+                (r.payer_id.trim().to_uppercase(), r.id.clone()),
+                Sent {
+                    key: r.key.clone(),
+                    status: r.status,
+                    correction_rejected,
+                    sent_on: r.sent_on,
+                    expected_by: r.expected_by,
+                    days: r.days,
+                    payer_claim_id: r.payer_claim_id.clone(),
+                    ack: r.ack.clone(),
+                    services: r.lines.iter().map(|l| (l.code.clone(), l.dos)).collect(),
+                },
+            );
+        }
+
         Learned {
             source: ds.source.clone(),
             synthetic: ds.synthetic,
@@ -209,6 +257,8 @@ impl Learned {
             payers,
             codes,
             history,
+            sent,
+            acks: !ds.acks.is_empty() || !ds.batch_acks.is_empty(),
             rules: rep.rules.rules.clone(),
             drifts: rep.drifts.clone(),
             contract: crate::contract::Index::new(
@@ -309,7 +359,8 @@ impl Learned {
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     /// rule, change, duplicate, resubmit, replaces, unknown_payer, new_code,
-    /// units, missing_dos, fee, slow
+    /// units, missing_dos, fee, slow; from the acknowledgments:
+    /// replaces_rejected, was_rejected, in_process, unacknowledged, payer_ref
     pub kind: &'static str,
     /// fix (likely denied), risk (may be denied), note (worth a look) or
     /// info (nothing to change).
@@ -328,6 +379,9 @@ pub struct Finding {
     pub drift: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worklist: Option<String>,
+    /// The claim sent it is about, on the Claims sent page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
     /// The same finding on different claims shares a key.
     pub key: String,
 }
@@ -415,6 +469,11 @@ pub struct LearnedFrom {
     pub payers: usize,
     pub rules: usize,
     pub changes: usize,
+    /// Claims sent and not settled (waiting, overdue or rejected) that a
+    /// claim checked can be found among.
+    pub open_sent: usize,
+    /// Whether 999s or 277CAs were loaded.
+    pub acks: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -545,6 +604,8 @@ impl Learned {
                 payers: self.payers.len(),
                 rules: self.rules(),
                 changes: self.changes(),
+                open_sent: self.sent.len(),
+                acks: self.acks,
             },
             files: out_files,
             claims: claims_out,
@@ -567,7 +628,8 @@ impl Learned {
             .collect();
 
         match pi {
-            None => claim_findings.push(Finding {
+            None => {
+                claim_findings.push(Finding {
                 kind: "unknown_payer",
                 severity: "note",
                 title: format!("No remittances from {payer_name} yet"),
@@ -580,14 +642,27 @@ impl Learned {
                 rule: None,
                 drift: None,
                 worklist: None,
+                sent: None,
                 key: format!("unknown_payer:{}", normalize_name(&payer_name)),
-            }),
+            });
+                // A payer sent claims but no remittances yet.
+                claim_findings.extend(self.prior_sent(c, &c.payer_id, &payer_name, false, None));
+            }
             Some(p) => {
                 // An already-paid claim risks no payment, only a duplicate
                 // denial, so it adds nothing to the dollars at risk.
-                if let Some(f) = self.prior_decision(c, p, &payer_name) {
+                let decided = self.prior_decision(c, p, &payer_name);
+                let was_decided = decided.is_some();
+                if let Some(f) = decided {
                     claim_findings.push(f);
                 }
+                claim_findings.extend(self.prior_sent(
+                    c,
+                    &self.payers[p].key,
+                    &payer_name,
+                    was_decided,
+                    Some(p),
+                ));
                 let key = &self.payers[p].key;
                 for d in self
                     .drifts
@@ -608,6 +683,7 @@ impl Learned {
                         rule: None,
                         drift: Some(d.id.clone()),
                         worklist: None,
+                        sent: None,
                         key: format!("drift:{}", d.id),
                     });
                 }
@@ -670,6 +746,7 @@ impl Learned {
                 rule: None,
                 drift: None,
                 worklist: None,
+                sent: None,
                 key: "missing_dos".into(),
             });
         }
@@ -736,6 +813,7 @@ impl Learned {
                     rule: None,
                     drift: Some(d.id.clone()),
                     worklist: None,
+                    sent: None,
                     key: format!("drift:{}", d.id),
                 });
             }
@@ -756,6 +834,7 @@ impl Learned {
                     rule: None,
                     drift: None,
                     worklist: None,
+                    sent: None,
                     key: format!("new_code:{}:{}", payer.key, l.code),
                 }),
                 Some(st)
@@ -782,6 +861,7 @@ impl Learned {
                         rule: None,
                         drift: None,
                         worklist: None,
+                        sent: None,
                         key: format!("units:{}:{}", payer.key, l.code),
                     });
                 }
@@ -840,6 +920,7 @@ impl Learned {
             rule: None,
             drift: None,
             worklist: None,
+            sent: None,
             key: kind.to_string(),
         };
         if c.is_replacement() {
@@ -911,6 +992,355 @@ impl Learned {
         f.worklist = last.worklist.clone();
         Some(f)
     }
+
+    /// What the acknowledgments of a claim already sent say about sending
+    /// it again: a claim rejected was never on file, so it goes as a new
+    /// claim, not a correction; a claim still being decided shouldn't be
+    /// sent twice; a correction needs the payer's own claim number.
+    fn prior_sent(
+        &self,
+        c: &ClaimIn,
+        payer_key: &str,
+        payer: &str,
+        decided: bool,
+        pi: Option<usize>,
+    ) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let Some(st) = self
+            .sent
+            .get(&(payer_key.trim().to_uppercase(), c.id.clone()))
+        else {
+            return out;
+        };
+        // The same services, as for decisions: claim numbers reused across
+        // visits are different claims.
+        let same = st.services.is_empty()
+            || c.lines.iter().any(|l| {
+                st.services.iter().any(|(code, dos)| {
+                    *code == l.code && (l.dos.is_none() || dos.is_none() || l.dos == *dos)
+                })
+            });
+        if !same {
+            return out;
+        }
+        let finding = |kind: &'static str,
+                       severity: &'static str,
+                       title: String,
+                       detail: String,
+                       action: String| Finding {
+            kind,
+            severity,
+            title,
+            detail,
+            action,
+            rate: None,
+            carc: None,
+            rule: None,
+            drift: None,
+            worklist: None,
+            sent: Some(st.key.clone()),
+            key: kind.to_string(),
+        };
+        let void = c.frequency == "8";
+        let replacing = c.is_replacement();
+        let ack = st.ack.as_ref();
+        let on =
+            |d: Option<NaiveDate>| d.map(fmt_date).unwrap_or_else(|| "a date not given".into());
+        let sent_on = on(st.sent_on);
+
+        // Rejected: by its batch's 999, or by a 277CA.
+        let rejected = st.status == "rejected" || st.correction_rejected;
+        if rejected && let Some(a) = ack {
+            let batch = a.stage == "batch_rejected";
+            let key = a.codes.first().cloned().unwrap_or_default();
+            let by = if a.by.is_empty() {
+                payer
+            } else {
+                a.by.as_str()
+            };
+            let said = if batch {
+                let errors = a
+                    .text
+                    .strip_prefix("999 rejected")
+                    .unwrap_or(&a.text)
+                    .trim_start_matches(": ")
+                    .trim_end_matches('.');
+                format!(
+                    "{by}'s 999 rejected its whole batch on {}{}",
+                    on(a.on),
+                    if errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {errors}")
+                    }
+                )
+            } else if key.is_empty() {
+                format!(
+                    "{by} rejected it on {}: {}",
+                    on(a.on),
+                    lower_first(a.text.trim_end_matches('.'))
+                )
+            } else {
+                format!(
+                    "{by} rejected it on {} for {} (277CA status {key})",
+                    on(a.on),
+                    crate::matching::reason_phrase(&key)
+                )
+            };
+            let fix = if batch {
+                "Fix what the 999 names in your billing system, and send it in a new batch."
+                    .to_string()
+            } else {
+                crate::matching::fix_one(&key, payer)
+            };
+            let why = if batch {
+                "with its batch".to_string()
+            } else if key.is_empty() {
+                String::new()
+            } else {
+                format!("for {}", crate::matching::reason_phrase(&key))
+            };
+            if st.correction_rejected {
+                // The claim is on file; only its last correction was turned
+                // away.
+                if replacing {
+                    out.push(finding(
+                        "was_rejected",
+                        "note",
+                        format!("Its last correction was rejected on {} {why}", on(a.on)).trim_end().to_string(),
+                        format!(
+                            "{said}. Correct that before sending this {}, or it is rejected the same way.",
+                            if void { "void" } else { "replacement" }
+                        ),
+                        fix,
+                    ));
+                }
+            } else if replacing {
+                let (what, verb) = if void {
+                    ("void (frequency code 8)", "void")
+                } else {
+                    ("replacement (frequency code 7)", "replace")
+                };
+                out.push(finding(
+                    "replaces_rejected",
+                    "fix",
+                    format!("Nothing on file to {verb}"),
+                    format!(
+                        "{said}. A rejected claim never entered {payer}'s system, so a {what} has nothing to {verb} and is rejected too."
+                    ),
+                    if void {
+                        format!("Don't send the void: {payer} has nothing on file to cancel.")
+                    } else {
+                        format!(
+                            "{fix} Then send it as a new claim (frequency code 1), without a payer claim number."
+                        )
+                    },
+                ));
+                return out;
+            } else {
+                out.push(finding(
+                    "was_rejected",
+                    "note",
+                    format!("Rejected on {} {why}", on(a.on)).trim_end().to_string(),
+                    format!(
+                        "{said}. Sending it again as a new claim is right, but it is rejected the same way unless that was corrected."
+                    ),
+                    fix,
+                ));
+            }
+        }
+
+        // Still being decided.
+        if !rejected && matches!(st.status, "waiting" | "overdue") {
+            let overdue = st.status == "overdue";
+            let payer_ack = ack.filter(|a| a.by_payer && a.stage == "accepted");
+            let icn = payer_ack
+                .map(|a| a.payer_claim_id.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(st.payer_claim_id.as_str());
+            let icn_text = if icn.is_empty() {
+                String::new()
+            } else {
+                format!(" (payer claim number {icn})")
+            };
+            match (payer_ack, replacing) {
+                (Some(a), false) => {
+                    let mut f = finding(
+                        "in_process",
+                        "fix",
+                        format!("Already accepted by {payer} on {}", on(a.on)),
+                        format!(
+                            "{payer} accepted claim {}{icn_text} for processing on {} and hasn't decided it yet. A second original claim for the same services is rejected or denied as a duplicate (CO-18).",
+                            c.id,
+                            on(a.on)
+                        ),
+                        if overdue {
+                            format!(
+                                "Don't resend it. It's been {} days without a decision, longer than {payer} usually takes: ask {payer} for its status (a 276 status request, or a call) instead.",
+                                st.days
+                            )
+                        } else {
+                            format!(
+                                "Don't resend it.{} If something changed, send a replacement (frequency code 7) with the payer's claim number{}.",
+                                st.expected_by
+                                    .map(|d| format!(" Its decision is due by {}.", fmt_date(d)))
+                                    .unwrap_or_default(),
+                                if icn.is_empty() { String::new() } else { format!(" {icn}") }
+                            )
+                        },
+                    );
+                    f.carc = Some("CO-18".into());
+                    out.push(f);
+                }
+                (Some(a), true) if !decided => out.push(finding(
+                    "replaces",
+                    "info",
+                    format!("{} the claim {payer} accepted on {}", if void { "Voids" } else { "Replaces" }, on(a.on)),
+                    format!(
+                        "{payer} accepted claim {}{icn_text} on {} and hasn't decided it yet, so there is a claim on file to {}.",
+                        c.id,
+                        on(a.on),
+                        if void { "void" } else { "replace" }
+                    ),
+                    String::new(),
+                )),
+                (Some(_), true) => {}
+                (None, false) if overdue => {
+                    let (title, detail) = match ack {
+                        Some(a) if self.acks => (
+                            format!("{payer} never acknowledged it"),
+                            format!(
+                                "Claim {} was sent on {sent_on}, and the last word on it was {}'s on {}: {}. {payer} never acknowledged or answered it in {} days, so sending it again is right.",
+                                c.id,
+                                a.by,
+                                on(a.on),
+                                lower_first(a.text.trim_end_matches('.')),
+                                st.days
+                            ),
+                        ),
+                        _ if self.acks => (
+                            format!("{payer} never acknowledged it"),
+                            format!(
+                                "Claim {} was sent on {sent_on}, and no 999 or 277CA came back for it. {payer} hasn't answered it in {} days, so sending it again is right.",
+                                c.id, st.days
+                            ),
+                        ),
+                        _ => (
+                            format!("Unanswered for {} days", st.days),
+                            format!(
+                                "Claim {} was sent on {sent_on} and {payer} hasn't answered it, later than it usually takes. Sending it again is right if {payer} has no record of it.",
+                                c.id
+                            ),
+                        ),
+                    };
+                    out.push(finding("unacknowledged", "info", title, detail, String::new()));
+                }
+                (None, false) => {
+                    let mut f = finding(
+                        "in_process",
+                        "risk",
+                        format!("Sent on {sent_on}, not answered yet"),
+                        format!(
+                            "Claim {} went to {payer} on {sent_on}{} and is still on time. A second original claim for the same services can be rejected or denied as a duplicate (CO-18).",
+                            c.id,
+                            st.expected_by
+                                .map(|d| format!(", with a decision due by {}", fmt_date(d)))
+                                .unwrap_or_default()
+                        ),
+                        "Don't resend it yet. If something changed, wait for the decision, then send a replacement (frequency code 7).".to_string(),
+                    );
+                    f.carc = Some("CO-18".into());
+                    f.key = "in_process_waiting".into();
+                    out.push(f);
+                }
+                (None, true) if !decided && self.acks => out.push(Finding {
+                    key: "replaces_unconfirmed".into(),
+                    ..finding(
+                    "replaces_rejected",
+                    "risk",
+                    format!("Nothing confirmed on file to {}", if void { "void" } else { "replace" }),
+                    format!(
+                        "Claim {} was sent on {sent_on}, and {payer} hasn't acknowledged it yet{}. Until it accepts the claim, it has nothing to {} and rejects this {}.",
+                        c.id,
+                        ack.map(|a| format!(" (the last word was {}'s on {}: {})", a.by, on(a.on), lower_first(a.text.trim_end_matches('.'))))
+                            .unwrap_or_default(),
+                        if void { "void" } else { "replace" },
+                        if void { "void" } else { "replacement" }
+                    ),
+                    if overdue {
+                        format!("Ask {payer} whether it has the claim. If it has no record, send it as a new claim (frequency code 1).")
+                    } else {
+                        format!("Wait for {payer}'s 277CA accepting the claim, and use the payer claim number it gives.")
+                    },
+                )}),
+                (None, true) => {}
+            }
+        }
+
+        // A correction must name the claim on file by the payer's number.
+        if replacing && !out.iter().any(|f| f.kind == "replaces_rejected") {
+            let mut known: Vec<(Option<NaiveDate>, String)> = Vec::new();
+            if let Some(a) = ack.filter(|a| !a.payer_claim_id.is_empty()) {
+                known.push((a.on, a.payer_claim_id.clone()));
+            }
+            if !st.payer_claim_id.is_empty() {
+                known.push((st.sent_on, st.payer_claim_id.clone()));
+            }
+            if let Some(p) = pi
+                && let Some(priors) = self.history.get(&(p, c.id.clone()))
+            {
+                for pr in priors.iter().filter(|pr| !pr.payer_claim_id.is_empty()) {
+                    known.push((Some(pr.remit), pr.payer_claim_id.clone()));
+                }
+            }
+            known.sort();
+            let norm = |s: &str| s.trim().to_uppercase();
+            if let Some((_, latest)) = known.last().cloned() {
+                let given = norm(&c.original_ref);
+                if given.is_empty() {
+                    out.push(finding(
+                        "payer_ref",
+                        "risk",
+                        "No payer claim number".into(),
+                        format!(
+                            "A {} needs {payer}'s claim number to find the claim it {}, and this one has none.",
+                            if void { "void" } else { "replacement" },
+                            if void { "cancels" } else { "replaces" }
+                        ),
+                        format!("Add {payer}'s claim number {latest} (REF*F8)."),
+                    ));
+                } else if !known.iter().any(|(_, k)| norm(k) == given) {
+                    let mut f = finding(
+                        "payer_ref",
+                        "fix",
+                        "Payer claim number doesn't match".into(),
+                        format!(
+                            "It refers to {payer} claim number {}, but {payer} numbered claim {} {latest}. A {} that names no claim on file is rejected.",
+                            c.original_ref.trim(),
+                            c.id,
+                            if void { "void" } else { "replacement" }
+                        ),
+                        format!("Use {latest} as the payer claim number (REF*F8)."),
+                    );
+                    f.key = "payer_ref_mismatch".into();
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// "Rejected for invalid information" in the middle of a sentence. Codes
+/// and names in capitals keep them.
+fn lower_first(s: &str) -> String {
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(a), Some(b)) if a.is_uppercase() && !b.is_uppercase() => {
+            a.to_lowercase().chain(s.chars().skip(1)).collect()
+        }
+        _ => s.to_string(),
+    }
 }
 
 fn fmt_money_cents(v: f64) -> String {
@@ -946,6 +1376,7 @@ fn rule_finding(r: &Rule) -> Finding {
         rule: Some(r.id.clone()),
         drift: r.drift.clone(),
         worklist: None,
+        sent: None,
         key: format!("rule:{}", r.id),
     }
 }
@@ -977,6 +1408,7 @@ fn change_finding(d: &Drift, code: &str, payer: &str) -> Finding {
         rule: None,
         drift: Some(d.id.clone()),
         worklist: None,
+        sent: None,
         key: format!("drift:{}", d.id),
     }
 }
@@ -1003,7 +1435,7 @@ fn summarize(claims: &[ClaimCheck]) -> Summary {
                     kind: f.kind,
                     severity: f.severity,
                     title: group_title(f),
-                    action: f.action.clone(),
+                    action: group_action(f),
                     claims: 0,
                     lines: 0,
                     at_risk: 0.0,
@@ -1067,10 +1499,32 @@ fn summarize(claims: &[ClaimCheck]) -> Summary {
 }
 
 fn group_title(f: &Finding) -> String {
-    match f.kind {
+    match f.key.as_str() {
         "duplicate" => "Already paid: sending again would be a duplicate".into(),
         "resubmit" => "Denied before: send the correction as a replacement".into(),
         "missing_dos" => "No date of service".into(),
+        "replaces_rejected" => "Correcting a rejected claim: nothing on file to correct".into(),
+        "replaces_unconfirmed" => "Correcting a claim the payer hasn't accepted yet".into(),
+        "was_rejected" => "Rejected before: check the cause was corrected".into(),
+        "in_process" => "Still being decided: sending again would be a duplicate".into(),
+        "in_process_waiting" => "Sent and not answered yet: too soon to resend".into(),
+        "payer_ref" => "Correction without the payer's claim number".into(),
+        "payer_ref_mismatch" => "Payer claim number doesn't match the claim on file".into(),
         _ => f.title.clone(),
+    }
+}
+
+/// What to do about a group of findings, when each claim's own action
+/// names its dates and numbers.
+fn group_action(f: &Finding) -> String {
+    match f.key.as_str() {
+        "replaces_rejected" => "Send each as a new claim (frequency code 1), once what was rejected is corrected.".into(),
+        "replaces_unconfirmed" => "Wait for the payer's 277CA accepting each claim, and use the payer claim number it gives.".into(),
+        "was_rejected" => "Correct what the 999 or 277CA named before sending each again.".into(),
+        "in_process" => "Don't resend them. Ask the payer for the status of any that are overdue.".into(),
+        "in_process_waiting" => "Wait for the decisions. If something changed, send a replacement afterwards.".into(),
+        "payer_ref" => "Add the payer's claim number (REF*F8) to each correction.".into(),
+        "payer_ref_mismatch" => "Use the payer's claim number for the claim on file (REF*F8).".into(),
+        _ => f.action.clone(),
     }
 }

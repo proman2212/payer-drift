@@ -627,6 +627,20 @@ fn print_check(res: &check::CheckReport, all: bool) {
     } else {
         format!("dated {}", fmt_date(res.as_of))
     };
+    let dated = if l.open_sent > 0 {
+        format!(
+            "{dated} · and {} claim{} sent still open{}",
+            l.open_sent,
+            if l.open_sent == 1 { "" } else { "s" },
+            if l.acks {
+                ", with their 999s and 277CAs"
+            } else {
+                ""
+            }
+        )
+    } else {
+        dated
+    };
     println!("  {}\n", p.c("2", &dated));
     for f in &res.files {
         for w in &f.warnings {

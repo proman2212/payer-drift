@@ -1737,7 +1737,7 @@ fn with_article(s: &str) -> String {
 }
 
 /// Why claims were rejected, to follow "rejected N claims for".
-fn reason_phrase(key: &str) -> String {
+pub(crate) fn reason_phrase(key: &str) -> String {
     let (cat, code, ent) = status_parts(key);
     let thing = match code {
         "164" => "member ID",
@@ -1763,6 +1763,25 @@ fn reason_phrase(key: &str) -> String {
         "A8" => format!("{} that conflicts with other fields", with_article(&whose)),
         "A4" => "no record of the claim".into(),
         _ => whose,
+    }
+}
+
+/// What to correct on one claim rejected with a 277CA status key, before it
+/// is sent again.
+pub(crate) fn fix_one(key: &str, by: &str) -> String {
+    let (_, code, _) = status_parts(key);
+    match code {
+        "164" | "29" | "30" | "31" | "32" | "33" => format!(
+            "Check the patient's current insurance card, or run an eligibility check (270/271) with {by}, and correct the member ID and name to match what {by} has."
+        ),
+        "562" | "145" | "128" => format!(
+            "Check the provider's NPI, taxonomy and tax ID against their enrollment with {by}."
+        ),
+        "187" => "Check the dates of service and correct them.".into(),
+        "116" => {
+            "Check the patient's coverage and send the claim to the payer that covers it.".into()
+        }
+        _ => format!("Correct what {by}'s 277CA names on the claim."),
     }
 }
 
