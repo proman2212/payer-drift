@@ -2,7 +2,7 @@
 //! It binds to loopback by default because remittances contain PHI.
 
 use crate::assets;
-use crate::check::Learned;
+use crate::check::{Filing, Learned};
 use crate::detect::Config;
 use crate::ingest;
 use crate::model::Dataset;
@@ -204,10 +204,40 @@ struct ClaimFile {
     text: String,
 }
 
+/// The files to check, alone, or with the dashboard's filing limits.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CheckBody {
+    Files(Vec<ClaimFile>),
+    With {
+        files: Vec<ClaimFile>,
+        #[serde(default)]
+        filing: Option<Filing>,
+    },
+}
+
 /// Check claims about to be sent against what was learned. Nothing is kept.
-async fn check_claims(State(s): State<Shared>, Json(files): Json<Vec<ClaimFile>>) -> Response {
-    let learned = match s.read() {
-        Ok(g) => g.learned.clone(),
+/// The filing limits are the ones sent, else the worklist's saved ones.
+async fn check_claims(State(s): State<Shared>, Json(body): Json<CheckBody>) -> Response {
+    let (files, sent_filing) = match body {
+        CheckBody::Files(f) => (f, None),
+        CheckBody::With { files, filing } => (files, filing),
+    };
+    if sent_filing.as_ref().is_some_and(|f| {
+        !(1..=3650).contains(&f.filing_days)
+            || f.payer_filing.values().any(|d| !(1..=3650).contains(d))
+    }) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "filing limits must be 1 to 3650 days",
+        )
+            .into_response();
+    }
+    let (learned, filing) = match s.read() {
+        Ok(g) => (
+            g.learned.clone(),
+            sent_filing.unwrap_or_else(|| Filing::from(&g.work.settings)),
+        ),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let Some(learned) = learned else {
@@ -217,7 +247,7 @@ async fn check_claims(State(s): State<Shared>, Json(files): Json<Vec<ClaimFile>>
         .iter()
         .map(|f| (f.name.as_str(), f.text.as_str()))
         .collect();
-    let res = learned.check(&files, chrono::Local::now().date_naive());
+    let res = learned.check_with(&files, chrono::Local::now().date_naive(), &filing);
     let mut out = Json(res).into_response();
     out.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

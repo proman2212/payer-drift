@@ -7,7 +7,8 @@
 //! denied, or when there is nothing learned to check it against. A claim
 //! already sent is checked against its 999 and 277CA acknowledgments: a
 //! correction of a claim the payer rejected, a second copy of one it is
-//! still deciding, a resend of a rejection. Each line
+//! still deciding, a resend of a rejection. A line served longer ago than
+//! the payer's filing limit is denied for timely filing. Each line
 //! is valued at the payer's recent allowed amount, so the dollars at risk
 //! are what the practice would actually lose.
 
@@ -19,13 +20,72 @@ use crate::report::Report;
 use crate::rules::{Cond, Facts, Rule, norm_mod};
 use crate::stats::{median, quantile};
 use chrono::NaiveDate;
-use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Paid lines per payer and code used for the current price.
 const PRICE_LINES: usize = 30;
 /// Paid lines needed before "more units than ever paid" is said.
 const UNITS_HISTORY: usize = 20;
+/// Days before the filing limit when a line is worth a look: time for a
+/// rejection to come back and be corrected.
+const FILING_SOON: i64 = 14;
+
+/// Timely filing: days from the date of service to get a claim to the
+/// payer, for every payer unless one has its own. The same settings as the
+/// worklist's, so the dashboard can send its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Filing {
+    #[serde(default = "default_filing_days")]
+    pub filing_days: u32,
+    #[serde(default)]
+    pub payer_filing: BTreeMap<String, u32>,
+}
+
+fn default_filing_days() -> u32 {
+    90
+}
+
+impl Default for Filing {
+    fn default() -> Self {
+        Filing {
+            filing_days: default_filing_days(),
+            payer_filing: BTreeMap::new(),
+        }
+    }
+}
+
+impl From<&crate::workstate::Settings> for Filing {
+    fn from(s: &crate::workstate::Settings) -> Self {
+        Filing {
+            filing_days: s.filing_days,
+            payer_filing: s.payer_filing.clone(),
+        }
+    }
+}
+
+impl Filing {
+    /// A payer's limit in days, and whether it is the payer's own.
+    pub fn days(&self, payer_key: &str) -> (u32, bool) {
+        let key = payer_key.trim().to_uppercase();
+        match self
+            .payer_filing
+            .iter()
+            .find(|(k, _)| k.trim().to_uppercase() == key)
+        {
+            Some((_, &d)) if d > 0 => (d, true),
+            _ => (self.filing_days.max(1), false),
+        }
+    }
+}
+
+/// What the filing check needs to know about one claim.
+struct FilingCtx {
+    days: u32,
+    own: bool,
+    /// When the claim was first sent, if it was.
+    first_sent: Option<NaiveDate>,
+}
 
 struct PayerInfo {
     key: String,
@@ -69,6 +129,8 @@ struct Sent {
     /// A correction sent after the claim was answered was rejected.
     correction_rejected: bool,
     sent_on: Option<NaiveDate>,
+    /// When its first submission was sent.
+    first_sent: Option<NaiveDate>,
     expected_by: Option<NaiveDate>,
     days: i64,
     payer_claim_id: String,
@@ -240,6 +302,12 @@ impl Learned {
                     status: r.status,
                     correction_rejected,
                     sent_on: r.sent_on,
+                    first_sent: r
+                        .history
+                        .iter()
+                        .find(|h| h.kind == "sent")
+                        .and_then(|h| h.on)
+                        .or(r.sent_on),
                     expected_by: r.expected_by,
                     days: r.days,
                     payer_claim_id: r.payer_claim_id.clone(),
@@ -359,7 +427,7 @@ impl Learned {
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     /// rule, change, duplicate, resubmit, replaces, unknown_payer, new_code,
-    /// units, missing_dos, fee, slow; from the acknowledgments:
+    /// units, missing_dos, fee, slow, filing; from the acknowledgments:
     /// replaces_rejected, was_rejected, in_process, unacknowledged, payer_ref
     pub kind: &'static str,
     /// fix (likely denied), risk (may be denied), note (worth a look) or
@@ -483,6 +551,8 @@ pub struct CheckReport {
     /// its data so it reads the same any day.
     pub dated_from: &'static str,
     pub learned: LearnedFrom,
+    /// The filing limits the claims were checked against.
+    pub filing: Filing,
     pub files: Vec<FileRead>,
     pub claims: Vec<ClaimCheck>,
     pub summary: Summary,
@@ -554,6 +624,16 @@ impl Learned {
     /// Check every file of claims. `today` dates real data; the demo is
     /// dated from the end of its data.
     pub fn check(&self, files: &[(&str, &str)], today: NaiveDate) -> CheckReport {
+        self.check_with(files, today, &Filing::default())
+    }
+
+    /// Check, with the practice's filing limits.
+    pub fn check_with(
+        &self,
+        files: &[(&str, &str)],
+        today: NaiveDate,
+        filing: &Filing,
+    ) -> CheckReport {
         let (as_of, dated_from) = match (self.synthetic, self.data_end) {
             (true, Some(end)) => (end, "data_end"),
             _ => (today, "today"),
@@ -571,7 +651,7 @@ impl Learned {
                         warnings: batch.warnings,
                     });
                     for c in &batch.claims {
-                        claims_out.push(self.check_claim(c, name, as_of));
+                        claims_out.push(self.check_claim(c, name, as_of, filing));
                     }
                 }
                 Err(e) => out_files.push(FileRead {
@@ -598,6 +678,7 @@ impl Learned {
         CheckReport {
             as_of,
             dated_from,
+            filing: filing.clone(),
             learned: LearnedFrom {
                 source: self.source.clone(),
                 files: self.files,
@@ -613,8 +694,15 @@ impl Learned {
         }
     }
 
-    fn check_claim(&self, c: &ClaimIn, file: &str, as_of: NaiveDate) -> ClaimCheck {
+    fn check_claim(
+        &self,
+        c: &ClaimIn,
+        file: &str,
+        as_of: NaiveDate,
+        filing: &Filing,
+    ) -> ClaimCheck {
         let pi = self.resolve(c);
+        let filing_ctx = self.filing_ctx(c, pi, filing);
         let payer_name = match pi {
             Some(p) => self.payers[p].name.clone(),
             None if !c.payer_name.trim().is_empty() => display_name(&c.payer_name),
@@ -624,7 +712,7 @@ impl Learned {
         let lines: Vec<LineCheck> = c
             .lines
             .iter()
-            .map(|l| self.check_line(c, l, pi, &payer_name, as_of))
+            .map(|l| self.check_line(c, l, pi, &payer_name, as_of, filing_ctx.as_ref()))
             .collect();
 
         match pi {
@@ -730,8 +818,14 @@ impl Learned {
         pi: Option<usize>,
         payer_name: &str,
         as_of: NaiveDate,
+        filing: Option<&FilingCtx>,
     ) -> LineCheck {
         let mut findings = Vec::new();
+        if let (Some(fc), Some(dos)) = (filing, l.dos)
+            && let Some(f) = filing_finding(fc, dos, as_of, payer_name)
+        {
+            findings.push(f);
+        }
         let expected = pi.and_then(|p| self.expected(p, l, as_of)).map(round2);
         if l.dos.is_none() {
             findings.push(Finding {
@@ -884,6 +978,47 @@ impl Learned {
             at_risk: round2(expected.unwrap_or(0.0) * rate),
             findings,
         }
+    }
+
+    /// The filing limit a claim is held to, or none when the payer already
+    /// has it on file: decided, or accepted on a 277CA. Its first
+    /// submission was in time then, and a correction has its own limit.
+    fn filing_ctx(&self, c: &ClaimIn, pi: Option<usize>, filing: &Filing) -> Option<FilingCtx> {
+        let key = pi.map_or(c.payer_id.as_str(), |p| self.payers[p].key.as_str());
+        let same = |code: &str, dos: Option<NaiveDate>| {
+            c.lines
+                .iter()
+                .any(|l| l.code == code && (l.dos.is_none() || dos.is_none() || l.dos == dos))
+        };
+        let decided = pi
+            .and_then(|p| self.history.get(&(p, c.id.clone())))
+            .is_some_and(|priors| {
+                priors
+                    .iter()
+                    .any(|pr| pr.lines.iter().any(|pl| same(&pl.code, pl.dos)))
+            });
+        let sent = self
+            .sent
+            .get(&(key.trim().to_uppercase(), c.id.clone()))
+            .filter(|st| {
+                st.services.is_empty() || st.services.iter().any(|(code, dos)| same(code, *dos))
+            });
+        let accepted = sent.is_some_and(|st| {
+            st.status != "rejected"
+                && st
+                    .ack
+                    .as_ref()
+                    .is_some_and(|a| a.by_payer && a.stage == "accepted")
+        });
+        if decided || accepted {
+            return None;
+        }
+        let (days, own) = filing.days(key);
+        Some(FilingCtx {
+            days,
+            own,
+            first_sent: sent.and_then(|st| st.first_sent),
+        })
     }
 
     /// Whether this claim number was already decided by the payer.
@@ -1331,6 +1466,93 @@ impl Learned {
     }
 }
 
+/// A line past its filing limit, or close to it.
+fn filing_finding(
+    fc: &FilingCtx,
+    dos: NaiveDate,
+    as_of: NaiveDate,
+    payer: &str,
+) -> Option<Finding> {
+    let deadline = dos + chrono::Duration::days(fc.days as i64);
+    let left = (deadline - as_of).num_days();
+    if left > FILING_SOON {
+        return None;
+    }
+    let limit = if fc.own {
+        format!(
+            "{} days from the date of service, as set for {payer}",
+            fc.days
+        )
+    } else {
+        format!(
+            "{} days from the date of service, as set for every payer",
+            fc.days
+        )
+    };
+    let base = |severity, title: String, detail: String, action: String, key: &str| Finding {
+        kind: "filing",
+        severity,
+        title,
+        detail,
+        action,
+        rate: None,
+        carc: None,
+        rule: None,
+        drift: None,
+        worklist: None,
+        sent: None,
+        key: key.into(),
+    };
+    let days = |n: i64| {
+        if n == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{n} days")
+        }
+    };
+    if left < 0 {
+        let action = match fc.first_sent {
+            Some(s) if s <= deadline => format!(
+                "It was first sent on {}, in time: send it with proof of timely filing, such as the clearinghouse's acceptance report for that submission, and ask {payer} to accept it.",
+                fmt_date(s)
+            ),
+            _ => format!(
+                "Check the limit in your contract with {payer} first; if it's longer, change it under Filing limits. Otherwise send it only with proof that it reached {payer} in time, or it can't be paid."
+            ),
+        };
+        let mut f = base(
+            "fix",
+            format!("Past the filing limit by {}", days(-left)),
+            format!(
+                "Served on {}, so the filing limit ({limit}) ran out on {}. A claim received after it is denied with CO-29 (time limit for filing has expired), and the patient usually can't be billed instead.",
+                fmt_date(dos),
+                fmt_date(deadline)
+            ),
+            action,
+            "filing_past",
+        );
+        f.rate = Some(1.0);
+        f.carc = Some("CO-29".into());
+        return Some(f);
+    }
+    Some(base(
+        "note",
+        if left == 0 {
+            "Last day to file".into()
+        } else {
+            format!("{} left to file", days(left))
+        },
+        format!(
+            "Served on {}: the filing limit ({limit}) runs out on {}. If the claim is rejected, its correction has to reach {payer} by then too.",
+            fmt_date(dos),
+            fmt_date(deadline)
+        ),
+        "Send it today and watch for its 277CA. Correct and resend a rejection the same day."
+            .into(),
+        "filing_soon",
+    ))
+}
+
 /// "Rejected for invalid information" in the middle of a sentence. Codes
 /// and names in capitals keep them.
 fn lower_first(s: &str) -> String {
@@ -1510,6 +1732,8 @@ fn group_title(f: &Finding) -> String {
         "in_process_waiting" => "Sent and not answered yet: too soon to resend".into(),
         "payer_ref" => "Correction without the payer's claim number".into(),
         "payer_ref_mismatch" => "Payer claim number doesn't match the claim on file".into(),
+        "filing_past" => "Past the filing limit: denied for timely filing (CO-29)".into(),
+        "filing_soon" => "Close to the filing limit: send today".into(),
         _ => f.title.clone(),
     }
 }
@@ -1525,6 +1749,8 @@ fn group_action(f: &Finding) -> String {
         "in_process_waiting" => "Wait for the decisions. If something changed, send a replacement afterwards.".into(),
         "payer_ref" => "Add the payer's claim number (REF*F8) to each correction.".into(),
         "payer_ref_mismatch" => "Use the payer's claim number for the claim on file (REF*F8).".into(),
+        "filing_past" => "Send each only with proof of timely filing, after checking the limit in the payer's contract.".into(),
+        "filing_soon" => "Send them today and correct any rejection the same day.".into(),
         _ => f.action.clone(),
     }
 }

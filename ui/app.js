@@ -1783,8 +1783,18 @@ function loadEngine() {
       },
       // Load the synthetic demo practice, so its claims can be checked.
       demo: () => x.pd_demo(),
-      // Check files of claims ([{ name, text }]) against what was learned.
-      check(files) {
+      // Check files of claims ([{ name, text }]) against what was learned,
+      // with the practice's filing limits.
+      check(files, filing) {
+        if (filing && x.pd_check_filing) {
+          const b = enc.encode(JSON.stringify(filing));
+          const bp = put(b);
+          try {
+            x.pd_check_filing(bp, b.length);
+          } finally {
+            x.pd_free(bp, b.length);
+          }
+        }
         for (const f of files) {
           const n = enc.encode(f.name);
           const d = enc.encode(f.text);
@@ -4016,10 +4026,18 @@ const lineWorst = (l) => l.findings.find((f) => f.severity !== "info")?.severity
 const claimFindings = (c) => [...c.findings, ...c.lines.flatMap((l) => l.findings.map((f) => ({ ...f, line: l })))];
 const changeCount = () => drifts().filter((d) => isAttention(d) && DENIAL_KINDS.includes(d.kind)).length;
 
+// The filing limits set under Filing limits, which claims are checked against.
+const filingLimits = () => ({ filing_days: Number(work.data.settings.filing_days) || 90, payer_filing: work.data.settings.payer_filing || {} });
+const filingSummary = () => {
+  const f = filingLimits();
+  const own = Object.keys(f.payer_filing).length;
+  return `a ${f.filing_days}-day filing limit${own ? ` (${own === 1 ? "1 payer with its own" : `${own} payers with their own`})` : ""}`;
+};
+
 /** Check files of claims: [{ name, text }]. Resolves to the check results. */
 async function runCheck(files) {
   if (state.mode === "server") {
-    const res = await fetch("api/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(files) });
+    const res = await fetch("api/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files, filing: filingLimits() }) });
     if (!res.ok) throw new Error(`the check failed (${res.status})`);
     return res.json();
   }
@@ -4029,7 +4047,7 @@ async function runCheck(files) {
       eng.demo();
       engineDemo = true;
     }
-    return eng.check(files);
+    return eng.check(files, filingLimits());
   } catch (err) {
     // A trap leaves the module unusable: start fresh next time.
     enginePromise = null;
@@ -4039,9 +4057,11 @@ async function runCheck(files) {
   }
 }
 
-function checkDone(res, ui) {
+function checkDone(res, ui, files) {
   const c = state.check;
   c.result = res;
+  // Kept in this tab only, to check again when the filing limits change.
+  c.files = files || null;
   c.view = res.summary.fix + res.summary.risk ? "todo" : "all";
   c.payer = "all";
   c.q = "";
@@ -4072,7 +4092,7 @@ async function checkFiles(files, ui) {
     await nextFrame();
     const res = await runCheck(texts);
     ui.progress.style.width = "100%";
-    checkDone(res, ui);
+    checkDone(res, ui, texts);
   } catch (err) {
     ui.status.textContent = `Couldn’t check these claims: ${err.message || err}`;
   } finally {
@@ -4095,10 +4115,11 @@ async function checkSample(ui) {
   }
   try {
     await nextFrame();
-    const res = await runCheck([{ name: "demo-claims.837", text: `${text}\n` }]);
+    const files = [{ name: "demo-claims.837", text: `${text}\n` }];
+    const res = await runCheck(files);
     if (ui) ui.progress.style.width = "100%";
-    checkDone(res, null);
-    if (ui) ui.status.textContent = "Showing the demo practice’s next batch: 27 claims dated the week after its last remittance.";
+    checkDone(res, null, files);
+    if (ui) ui.status.textContent = "Showing the demo practice’s next batch: 29 claims dated the week after its last remittance.";
   } catch (err) {
     if (ui) ui.status.textContent = `Couldn’t check the sample: ${err.message || err}`;
   } finally {
@@ -4130,12 +4151,12 @@ function checkPage() {
         {},
         el("span", { class: "eyebrow" }, icon("shield", "i sm"), "Claim check"),
         el("h1", {}, "Catch denials ", el("em", {}, "before"), " you send."),
-        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Claims already sent are checked against their 999s and 277CAs too. Fix them while they’re still drafts."),
+        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Claims already sent are checked against their 999s and 277CAs too, and every line against its payer’s filing limit. Fix them while they’re still drafts."),
         el(
           "p",
           { class: "source-line" },
           icon(server ? "database" : "lock", "i sm"),
-          `${server ? "Checked by payer-drift on this computer" : "Checked in this browser"} against ${plural(ruleList().length, "payer rule")}, ${plural(changeCount(), "recent change")}${openSent() ? ` and ${plural(openSent(), "claim")} sent still open` : ""}`,
+          `${server ? "Checked by payer-drift on this computer" : "Checked in this browser"} against ${plural(ruleList().length, "payer rule")}, ${plural(changeCount(), "recent change")}${openSent() ? `, ${plural(openSent(), "claim")} sent still open` : ""} and ${filingSummary()}`,
           r.meta.synthetic ? ` · the demo is dated ${fmtDate(r.meta.last_date, "long")}, the end of its data` : "",
         ),
       ),
@@ -4396,6 +4417,7 @@ function renderCheckResults() {
   const s = res.summary;
   if (res.claims.length) {
     headActions.append(
+      el("button", { class: "btn", type: "button", onclick: openFilingSettings, title: "Days from the date of service to get a claim to each payer" }, icon("clock", "i sm"), "Filing limits"),
       el("button", { class: "btn", type: "button", onclick: copyFixList, disabled: s.fix + s.risk + s.review ? null : "" }, icon("copy", "i sm"), "Copy fix list"),
       el("button", { class: "btn", type: "button", onclick: exportCheck }, icon("download", "i sm"), "Export CSV"),
     );
@@ -4418,7 +4440,7 @@ function renderCheckResults() {
       { class: "kpis", "aria-label": "Check figures" },
       tile("Fix before sending", "octagon", fmtInt(toFix), `of ${fmtInt(s.claims)}`, toFix ? `${fmtInt(s.fix)} likely denied · ${fmtInt(s.risk)} at risk` : "Nothing learned says these will be denied"),
       tile("Payments at risk", "dollar", fmtMoney(s.at_risk), null, s.expected > 0 ? `of about ${fmtMoney(s.expected)} these claims should pay` : "No payer history to value them"),
-      tile("Worth a look", "info", fmtInt(s.review), null, s.review ? "New payers, new codes or resent claims" : "Nothing unusual"),
+      tile("Worth a look", "info", fmtInt(s.review), null, s.review ? "New payers or codes, resent claims, filing deadlines" : "Nothing unusual"),
       tile("Clear to send", "checkCircle", fmtInt(s.clear), null, `${fmtPct(s.claims ? s.clear / s.claims : 0, 0)} of the batch · ${plural(s.lines, "line")} in all`),
     ),
   );
@@ -5349,15 +5371,28 @@ function exportClaims(patternIndex, rows) {
   toast(`${plural(list.length, "claim")} exported`);
 }
 
+// The claims last checked, again: after the filing limits change.
+async function recheckClaims() {
+  const c = state.check;
+  if (!c.files) return;
+  try {
+    checkDone(await runCheck(c.files), null, c.files);
+  } catch {
+    // The old results stay; checking again by hand shows the error.
+  }
+}
+
 function openFilingSettings() {
   if (document.querySelector(".modal-backdrop")) return;
   const prevFocus = document.activeElement;
   const s = work.data.settings;
-  const payers = matching()?.payers || [];
+  // Every payer: those claims were sent to, and those with remittances.
+  const seen = new Set();
+  const payers = [...(matching()?.payers || []).map((p) => ({ id: p.payer_id, name: p.payer })), ...state.report.payers.map((p) => ({ id: p.id, name: p.name }))].filter((p) => p.id && !seen.has(p.id) && seen.add(p.id));
   const close = () => { backdrop.remove(); prevFocus?.focus?.(); };
   const base = s.filing_days || 90;
   const days = el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, value: base, "aria-label": "Default filing limit in days", required: "" });
-  const per = payers.map((p) => ({ p, input: el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, placeholder: String(base), value: s.payer_filing?.[p.payer_id] || "", "aria-label": `Filing limit for ${p.payer}` }) }));
+  const per = payers.map((p) => ({ p, input: el("input", { class: "search-input num-input", type: "number", min: 1, max: 3650, placeholder: String(base), value: s.payer_filing?.[p.id] || "", "aria-label": `Filing limit for ${p.name}` }) }));
   days.addEventListener("input", () => { for (const x of per) x.input.placeholder = days.value || "90"; });
   const form = el(
     "form",
@@ -5366,15 +5401,18 @@ function openFilingSettings() {
       const d = Math.round(Number(days.value));
       if (!(d >= 1 && d <= 3650)) { days.focus(); return; }
       const payer_filing = {};
-      for (const { p, input } of per) { const v = Math.round(Number(input.value)); if (input.value !== "" && v >= 1 && v <= 3650 && v !== d) payer_filing[p.payer_id] = v; }
-      if (await work.put({}, { ...work.data.settings, filing_days: d, payer_filing })) toast("Filing limits saved");
+      for (const { p, input } of per) { const v = Math.round(Number(input.value)); if (input.value !== "" && v >= 1 && v <= 3650 && v !== d) payer_filing[p.id] = v; }
+      if (await work.put({}, { ...work.data.settings, filing_days: d, payer_filing })) {
+        toast("Filing limits saved");
+        await recheckClaims();
+      }
       close();
       render({ keepScroll: true });
     } },
     el("div", { class: "modal-head" }, el("h3", {}, "Filing limits"), el("button", { class: "icon-btn", type: "button", "aria-label": "Close", onclick: close }, icon("x"))),
     el("p", { class: "muted" }, "Days from the date of service to get a claim to the payer. Commercial payers often allow 90 to 180 days, Medicare a year; check each contract. A claim sent in time but never received can usually still be resent with the clearinghouse’s acceptance report as proof."),
     el("label", { class: "fld row" }, el("span", {}, "Every payer, unless set below"), days, el("span", { class: "faint" }, "days")),
-    el("div", { class: "per-payer" }, ...per.map(({ p, input }) => el("label", { class: "fld row" }, el("span", {}, p.payer), input, el("span", { class: "faint" }, "days")))),
+    el("div", { class: "per-payer" }, ...per.map(({ p, input }) => el("label", { class: "fld row" }, el("span", {}, p.name), input, el("span", { class: "faint" }, "days")))),
     el("p", { class: "faint small" }, icon(work.backend === "server" ? "database" : "lock", "i xs"), " ", work.where(), "."),
     el("div", { class: "modal-foot" }, el("span", { style: { flex: 1 } }), el("button", { class: "btn", type: "button", onclick: close }, "Cancel"), el("button", { class: "btn primary", type: "submit" }, "Save")),
   );

@@ -1773,6 +1773,19 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
     }) {
         out.push(resend(r, "1"));
     }
+
+    // Timely filing, at the default 90 days from the date of service. A
+    // visit from September found in a backlog, never sent: past the limit.
+    let late = |code: &str, units: f64, on: NaiveDate| LineIn {
+        code: code.into(),
+        mods: Vec::new(),
+        units,
+        billed: (fee(code).0 * units * 100.0).round() / 100.0,
+        dos: Some(on),
+    };
+    out.insert(8, claim("SMMT7", vec![late("99213", 1.0, d(2026, 9, 8))]));
+    // One served late in September: six days left to file.
+    out.insert(18, claim("TDWMC", vec![late("99213", 1.0, d(2026, 9, 25))]));
     out
 }
 

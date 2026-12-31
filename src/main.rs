@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use payer_drift::detect::{Config, Drift, fmt_date, fmt_money};
 use payer_drift::{
     assets, check, era, ingest, matching, model::Dataset, report, server, synth, underpay,
+    workstate,
 };
 use std::io::IsTerminal;
 use std::net::SocketAddr;
@@ -131,6 +132,17 @@ enum Cmd {
         /// Exit with status 1 when any claim is likely to be denied or at risk.
         #[arg(long)]
         strict: bool,
+        /// Filing limit in days from the date of service, for every payer
+        /// without its own. Default: 90, or what the worklist file says.
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        filing_days: Option<u32>,
+        /// A payer's own filing limit, as PAYER_ID=DAYS; repeat for more.
+        #[arg(long = "filing", value_name = "PAYER=DAYS", value_parser = parse_payer_days)]
+        filing: Vec<(String, u32)>,
+        /// Take the filing limits saved in this worklist file (what `serve`
+        /// writes, payer-drift-worklist.json by default).
+        #[arg(long, value_name = "FILE")]
+        worklist: Option<PathBuf>,
     },
     /// Write a single self-contained HTML report (no server needed).
     Export {
@@ -604,6 +616,24 @@ fn print_underpaid(u: &underpay::Underpaid, all: bool) {
     println!();
 }
 
+/// `MRDN1=180`: a payer's own filing limit.
+fn parse_payer_days(s: &str) -> Result<(String, u32), String> {
+    let (payer, days) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected PAYER_ID=DAYS, got {s:?}"))?;
+    let payer = payer.trim();
+    let days: u32 = days
+        .trim()
+        .parse()
+        .map_err(|_| format!("{days:?} is not a number of days"))?;
+    if payer.is_empty() || !(1..=3650).contains(&days) {
+        return Err(format!(
+            "expected PAYER_ID=DAYS with 1 to 3650 days, got {s:?}"
+        ));
+    }
+    Ok((payer.to_string(), days))
+}
+
 fn print_check(res: &check::CheckReport, all: bool) {
     let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
     let s = &res.summary;
@@ -627,9 +657,23 @@ fn print_check(res: &check::CheckReport, all: bool) {
     } else {
         format!("dated {}", fmt_date(res.as_of))
     };
+    let own = res.filing.payer_filing.len();
+    let dated = format!(
+        "{dated} · {}-day filing limit{}",
+        res.filing.filing_days,
+        if own > 0 {
+            if own == 1 {
+                " (1 payer with its own)".to_string()
+            } else {
+                format!(" ({own} payers with their own)")
+            }
+        } else {
+            String::new()
+        }
+    );
     let dated = if l.open_sent > 0 {
         format!(
-            "{dated} · and {} claim{} sent still open{}",
+            "{dated} · {} claim{} sent still open{}",
             l.open_sent,
             if l.open_sent == 1 { "" } else { "s" },
             if l.acks {
@@ -961,7 +1005,27 @@ fn main() -> Result<()> {
             all,
             json,
             strict,
+            filing_days,
+            filing,
+            worklist,
         } => {
+            if let Some(p) = worklist.as_deref().filter(|p| !p.exists()) {
+                anyhow::bail!("no worklist file at {}", p.display());
+            }
+            let mut limits = match &worklist {
+                Some(p) => check::Filing::from(
+                    &workstate::WorkState::load(p)
+                        .map_err(|e| anyhow::anyhow!("could not read {}: {e}", p.display()))?
+                        .settings,
+                ),
+                None => check::Filing::default(),
+            };
+            if let Some(d) = filing_days {
+                limits.filing_days = d;
+            }
+            for (payer, d) in filing {
+                limits.payer_filing.insert(payer, d);
+            }
             let demo_batch = claims.is_empty();
             if demo_batch && !(source.demo || source.data.is_empty()) {
                 anyhow::bail!("name the 837 files or claims CSVs to check");
@@ -986,7 +1050,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|(n, t)| (n.as_str(), t.as_str()))
                 .collect();
-            let res = learned.check(&files, chrono::Local::now().date_naive());
+            let res = learned.check_with(&files, chrono::Local::now().date_naive(), &limits);
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {

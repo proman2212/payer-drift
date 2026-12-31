@@ -263,7 +263,7 @@ fn claim_check_flags_each_planted_problem_in_the_sample_batch() {
         let s = &res.summary;
         assert_eq!(
             (s.claims, s.fix, s.risk, s.review, s.clear),
-            (27, 8, 1, 3, 15),
+            (29, 9, 1, 4, 15),
             "seed {seed}: {:#?}",
             s.groups
         );
@@ -369,6 +369,31 @@ fn claim_check_flags_each_planted_problem_in_the_sample_batch() {
             (c.payer_id.as_deref(), c.status, f.severity),
             (Some("AURHP"), "clear", "info")
         );
+        // Timely filing at the default 90 days: a September visit from a
+        // backlog is past the limit, one from late September close to it.
+        let filing = |key: &str| -> Vec<&payer_drift::check::ClaimCheck> {
+            res.claims
+                .iter()
+                .filter(|c| findings(c).iter().any(|f| f.key == key))
+                .collect()
+        };
+        let past = filing("filing_past");
+        assert_eq!(past.len(), 1, "seed {seed}");
+        assert_eq!(
+            (past[0].payer_id.as_deref(), past[0].status),
+            (Some("SMMT7"), "fix")
+        );
+        assert!(
+            past[0].at_risk > 0.0,
+            "a claim past the limit risks its payment"
+        );
+        let soon = filing("filing_soon");
+        assert_eq!(soon.len(), 1, "seed {seed}");
+        assert_eq!(
+            (soon[0].payer_id.as_deref(), soon[0].status),
+            (Some("TDWMC"), "review")
+        );
+        assert_eq!(res.filing, payer_drift::check::Filing::default());
         // The Meridian correction names the payer's claim number.
         assert!(
             res.claims
@@ -549,6 +574,116 @@ fn claim_check_reads_the_acknowledgments_of_claims_sent() {
         NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
     );
     assert!(res.claims[0].findings.iter().all(|f| f.sent.is_none()));
+}
+
+#[test]
+fn claim_check_holds_claims_to_filing_limits() {
+    use payer_drift::check::{Filing, Learned};
+    let ds = payer_drift::synth::demo_dataset(835);
+    let rep = payer_drift::report::build(&ds, &Config::default());
+    let learned = Learned::new(&ds, &rep);
+    let sample = payer_drift::synth::demo_claims_837(&ds);
+    let day = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+    let run = |f: &Filing| learned.check_with(&[("claims.837", &sample)], day, f);
+    let filing_findings = |res: &payer_drift::check::CheckReport| -> Vec<(String, String, String)> {
+        res.claims
+            .iter()
+            .flat_map(|c| {
+                c.lines
+                    .iter()
+                    .flat_map(|l| &l.findings)
+                    .filter(|f| f.kind == "filing")
+                    .map(|f| (c.id.clone(), f.key.clone(), f.action.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    // A longer limit for everyone clears both.
+    let res = run(&Filing {
+        filing_days: 120,
+        ..Filing::default()
+    });
+    assert!(filing_findings(&res).is_empty());
+    assert_eq!(res.summary.fix, 8);
+
+    // A payer's own limit wins over the default.
+    let mut f = Filing::default();
+    f.payer_filing.insert("SMMT7".into(), 60);
+    f.payer_filing.insert("tdwmc".into(), 365);
+    let res = run(&f);
+    let got = filing_findings(&res);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "filing_past");
+    let line = res
+        .claims
+        .iter()
+        .flat_map(|c| c.lines.iter().flat_map(|l| &l.findings))
+        .find(|f| f.key == "filing_past")
+        .unwrap();
+    assert_eq!(line.title, "Past the filing limit by 41 days");
+    assert_eq!(line.carc.as_deref(), Some("CO-29"));
+
+    // With a 30-day limit, Aurora's lost batch (served and sent October 13)
+    // is past it, but was first sent in time. Claims on file, decided or
+    // accepted by the payer, aren't held to it: the Meridian replacement,
+    // Tidewater's claim being decided, Summit's paid one.
+    let res = run(&Filing {
+        filing_days: 30,
+        ..Filing::default()
+    });
+    let got = filing_findings(&res);
+    let lost = res
+        .claims
+        .iter()
+        .find(|c| c.findings.iter().any(|f| f.kind == "unacknowledged"))
+        .unwrap();
+    let (_, key, action) = got.iter().find(|(id, ..)| *id == lost.id).unwrap();
+    assert_eq!(key, "filing_past");
+    assert!(
+        action.contains("first sent on October 13, 2026, in time"),
+        "{action}"
+    );
+    for kind in ["replaces", "in_process", "duplicate"] {
+        let c = res
+            .claims
+            .iter()
+            .find(|c| c.findings.iter().any(|f| f.kind == kind))
+            .unwrap();
+        assert!(
+            got.iter().all(|(id, ..)| *id != c.id),
+            "{kind}: a claim on file has no filing limit to meet"
+        );
+    }
+    // A rejected claim was never on file: its limit keeps running (it was
+    // served December 8).
+    let res = run(&Filing {
+        filing_days: 5,
+        ..Filing::default()
+    });
+    let got = filing_findings(&res);
+    let rejected = res
+        .claims
+        .iter()
+        .find(|c| c.findings.iter().any(|f| f.kind == "replaces_rejected"))
+        .unwrap();
+    assert!(
+        got.iter()
+            .any(|(id, key, _)| *id == rejected.id && key == "filing_past")
+    );
+
+    // The last day.
+    let res = run(&Filing {
+        filing_days: 84,
+        ..Filing::default()
+    });
+    assert!(
+        res.claims
+            .iter()
+            .flat_map(|c| c.lines.iter().flat_map(|l| &l.findings))
+            .any(|f| f.title == "Last day to file"),
+        "the Tidewater claim served September 25 is due December 18"
+    );
 }
 
 fn underpaid(ds: &payer_drift::model::Dataset) -> payer_drift::underpay::Underpaid {

@@ -42,21 +42,40 @@ const enc = new TextEncoder();
 if (demoClaims) {
   const t0 = performance.now();
   const n = x.pd_demo();
-  const name = enc.encode(basename(demoClaims));
-  const data = readFileSync(demoClaims);
-  const np = put(name);
-  const dp = put(data);
-  x.pd_check_add(np, name.length, dp, data.length);
-  x.pd_free(np, name.length);
-  x.pd_free(dp, data.length);
-  const len = x.pd_check(Date.now() / 1000, -new Date().getTimezoneOffset());
-  const res = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+  const check = () => {
+    const name = enc.encode(basename(demoClaims));
+    const data = readFileSync(demoClaims);
+    const np = put(name);
+    const dp = put(data);
+    x.pd_check_add(np, name.length, dp, data.length);
+    x.pd_free(np, name.length);
+    x.pd_free(dp, data.length);
+    const len = x.pd_check(Date.now() / 1000, -new Date().getTimezoneOffset());
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+  };
+  const res = check();
   const s = res.summary;
   const ms = Math.round(performance.now() - t0);
   console.log(`demo practice: ${n} files; ${s.claims} claims checked in ${ms} ms: ${s.fix} likely denied, ${s.risk} at risk, ${s.review} to review, ${s.clear} clear`);
   for (const g of s.groups) console.log(`  ${g.severity.padEnd(5)} ${g.claims} × ${g.title}`);
   const got = [s.claims, s.fix, s.risk, s.review, s.clear].join("/");
-  if (got !== "27/8/1/3/15") throw new Error(`expected 27/8/1/3/15 claims (all/fix/risk/review/clear), got ${got}`);
+  if (got !== "29/9/1/4/15") throw new Error(`expected 29/9/1/4/15 claims (all/fix/risk/review/clear), got ${got}`);
+  // The page's filing limits: 120 days clears the two claims near or past 90.
+  const setFiling = (json) => {
+    const b = enc.encode(json);
+    const p = put(b);
+    try {
+      return x.pd_check_filing(p, b.length);
+    } finally {
+      x.pd_free(p, b.length);
+    }
+  };
+  if (setFiling('{"filing_days": 0}') !== 0) throw new Error("a filing limit of 0 days must be refused");
+  if (setFiling('{"appeal_days": 90, "filing_days": 120, "payer_filing": {}}') !== 1) throw new Error("the filing limits were refused");
+  const r2 = check();
+  const got2 = [r2.summary.claims, r2.summary.fix, r2.summary.review, r2.filing.filing_days].join("/");
+  console.log(`with a 120-day filing limit: ${r2.summary.fix} likely denied, ${r2.summary.review} to review`);
+  if (got2 !== "29/8/3/120") throw new Error(`expected 29/8/3/120 with a 120-day filing limit, got ${got2}`);
   process.exit(0);
 }
 

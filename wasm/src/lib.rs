@@ -13,9 +13,11 @@
 //! Claims about to be sent are checked the same way: `pd_check_add` each
 //! file, then `pd_check` returns the results JSON's length. `pd_demo` loads
 //! the synthetic demo practice, so its claims can be checked too.
+//! `pd_check_filing` sets the filing limits they are checked against, as
+//! the worklist settings' JSON (`{"filing_days": 90, "payer_filing": {}}`).
 
 use chrono::{DateTime, FixedOffset};
-use payer_drift::check::Learned;
+use payer_drift::check::{Filing, Learned};
 use payer_drift::detect::Config;
 use payer_drift::ingest::{self, Format};
 use payer_drift::model::Dataset;
@@ -29,6 +31,8 @@ struct Engine {
     learned: Option<Learned>,
     /// Claim files waiting for `pd_check`.
     claims: Vec<(String, String)>,
+    /// The filing limits claims are checked against.
+    filing: Filing,
 }
 
 fn empty() -> Dataset {
@@ -41,6 +45,7 @@ thread_local! {
         out: Vec::new(),
         learned: None,
         claims: Vec::new(),
+        filing: Filing::default(),
     });
 }
 
@@ -164,6 +169,28 @@ pub unsafe extern "C" fn pd_check_add(
     ENGINE.with_borrow_mut(|e| e.claims.push((name, text)));
 }
 
+/// Set the filing limits claims are checked against, from the worklist
+/// settings' JSON (other fields are ignored). Returns 1, or 0 when the JSON
+/// can't be read or a limit is out of range, leaving the limits as they were.
+///
+/// # Safety
+/// The pointer and length must describe an initialized buffer from
+/// `pd_alloc`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pd_check_filing(data: *const u8, data_len: usize) -> u32 {
+    let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+    match serde_json::from_slice::<Filing>(bytes) {
+        Ok(f)
+            if (1..=3650).contains(&f.filing_days)
+                && f.payer_filing.values().all(|d| (1..=3650).contains(d)) =>
+        {
+            ENGINE.with_borrow_mut(|e| e.filing = f);
+            1
+        }
+        _ => 0,
+    }
+}
+
 /// Check the queued claims against what was learned, learning first if
 /// nothing was built yet. Returns the results JSON's length; read it from
 /// `pd_out_ptr`. The queue is emptied.
@@ -180,7 +207,10 @@ pub extern "C" fn pd_check(unix_seconds: f64, utc_offset_minutes: i32) -> usize 
             .iter()
             .map(|(n, t)| (n.as_str(), t.as_str()))
             .collect();
-        let res = e.learned.as_ref().map(|l| l.check(&refs, now.date_naive()));
+        let res = e
+            .learned
+            .as_ref()
+            .map(|l| l.check_with(&refs, now.date_naive(), &e.filing));
         e.out = serde_json::to_vec(&res).unwrap_or_default();
         e.out.len()
     })
