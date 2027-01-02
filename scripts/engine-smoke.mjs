@@ -76,6 +76,30 @@ if (demoClaims) {
   const got2 = [r2.summary.claims, r2.summary.fix, r2.summary.review, r2.filing.filing_days].join("/");
   console.log(`with a 120-day filing limit: ${r2.summary.fix} likely denied, ${r2.summary.review} to review`);
   if (got2 !== "29/8/3/120") throw new Error(`expected 29/8/3/120 with a 120-day filing limit, got ${got2}`);
+  // The routine fixes, made in the file by pd_fix, and the batch checked
+  // again: duplicates held back, frequency codes and a payer claim number.
+  if (setFiling('{"filing_days": 90, "payer_filing": {}}') !== 1) throw new Error("the filing limits were refused");
+  const edits = res.claims
+    .map((c) => ({ claim: c.seq, id: c.id, ops: [...c.findings, ...c.lines.flatMap((l) => l.findings)].flatMap((f) => (f.fixes || []).find((o) => o.routine)?.ops || []) }))
+    .filter((e) => e.ops.length);
+  const req = enc.encode(JSON.stringify([{ name: basename(demoClaims), text: readFileSync(demoClaims, "utf8"), edits }]));
+  const rp = put(req);
+  const flen = x.pd_fix(rp, req.length);
+  x.pd_free(rp, req.length);
+  const [fixed] = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), flen)));
+  if (!fixed || fixed.error) throw new Error(`pd_fix failed: ${fixed?.error}`);
+  const fname = enc.encode(basename(demoClaims));
+  const fdata = enc.encode(fixed.text);
+  const fnp = put(fname);
+  const fdp = put(fdata);
+  x.pd_check_add(fnp, fname.length, fdp, fdata.length);
+  x.pd_free(fnp, fname.length);
+  x.pd_free(fdp, fdata.length);
+  const alen = x.pd_check(Date.now() / 1000, -new Date().getTimezoneOffset());
+  const a = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), alen))).summary;
+  const got3 = [fixed.changes.length, fixed.held.length, a.claims, a.fix, a.risk, a.review, a.clear].join("/");
+  console.log(`routine fixes: ${fixed.changes.length} changes, ${fixed.held.length} held back; checked again: ${a.fix} likely denied, ${a.risk} at risk, ${a.review} to review, ${a.clear} clear`);
+  if (got3 !== "5/2/27/6/1/5/15") throw new Error(`expected 5/2/27/6/1/5/15 after the routine fixes, got ${got3}`);
   process.exit(0);
 }
 

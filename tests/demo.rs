@@ -686,6 +686,156 @@ fn claim_check_holds_claims_to_filing_limits() {
     );
 }
 
+/// What a clearinghouse checks in an 837 before anything else: the control
+/// counts, HL and LX numbering, and claim totals that add up.
+fn assert_well_formed_837(text: &str) {
+    let segs: Vec<Vec<&str>> = text
+        .split('~')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('*').collect())
+        .collect();
+    let (mut st, mut hl, mut lx) = (0, 0, 0);
+    let mut clm: Option<(f64, f64)> = None;
+    let close = |clm: &mut Option<(f64, f64)>| {
+        if let Some((want, got)) = clm.take() {
+            assert!((want - got).abs() < 0.005, "CLM02 {want}, lines {got}");
+        }
+    };
+    for (i, s) in segs.iter().enumerate() {
+        match s[0] {
+            "ST" => {
+                st = i;
+                hl = 0;
+            }
+            "HL" => {
+                close(&mut clm);
+                hl += 1;
+                assert_eq!(s[1], hl.to_string());
+            }
+            "CLM" => {
+                close(&mut clm);
+                lx = 0;
+                clm = Some((s[2].parse().unwrap(), 0.0));
+            }
+            "LX" => {
+                lx += 1;
+                assert_eq!(s[1], lx.to_string());
+            }
+            "SV1" => clm.as_mut().unwrap().1 += s[2].parse::<f64>().unwrap(),
+            "SE" => {
+                close(&mut clm);
+                assert_eq!(s[1], (i - st + 1).to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn claim_check_fixes_are_made_in_the_file() {
+    use payer_drift::check::Learned;
+    use payer_drift::fix::{self, Edit, Op};
+    let ds = demo_dataset(835);
+    let rep = payer_drift::report::build(&ds, &Config::default());
+    let learned = Learned::new(&ds, &rep);
+    let day = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+    let sample = payer_drift::synth::demo_claims_837(&ds);
+    let res = learned.check(&[("demo-claims.837", &sample)], day);
+
+    // The routine fixes alone: the two duplicates held back, the
+    // correction of a rejected claim sent as new, the resend of a denied
+    // claim made a replacement with the payer's claim number.
+    let routine = fix::routine_edits(&res);
+    let fixed = fix::apply("demo-claims.837", &sample, &routine["demo-claims.837"]).unwrap();
+    assert_eq!(
+        (fixed.held.len(), fixed.changes.len(), fixed.claims),
+        (2, 5, 27)
+    );
+    assert_well_formed_837(&fixed.text);
+    let after = learned.check(&[("demo-claims.837", &fixed.text)], day);
+    let s = &after.summary;
+    assert_eq!(
+        (s.claims, s.fix, s.risk, s.review, s.clear),
+        (27, 6, 1, 5, 15)
+    );
+
+    // Every suggested fix, the first of each finding's, with a prior
+    // authorization number typed in.
+    let edits: Vec<Edit> = res
+        .claims
+        .iter()
+        .filter_map(|c| {
+            let ops: Vec<Op> = c
+                .findings
+                .iter()
+                .chain(c.lines.iter().flat_map(|l| &l.findings))
+                .filter_map(|f| f.fixes.first())
+                .flat_map(|o| o.ops.iter().cloned())
+                .map(|op| match op {
+                    Op::PriorAuth { .. } => Op::PriorAuth {
+                        value: "AUTH-55821".into(),
+                    },
+                    op => op,
+                })
+                .collect();
+            (!ops.is_empty()).then(|| Edit {
+                claim: c.seq,
+                id: c.id.clone(),
+                ops,
+            })
+        })
+        .collect();
+    assert_eq!(edits.len(), 10);
+    let fixed = fix::apply("demo-claims.837", &sample, &edits).unwrap();
+    assert!(fixed.skipped.is_empty(), "{:?}", fixed.skipped);
+    assert_eq!(
+        fixed.held.len(),
+        3,
+        "the duplicates and the claim past its filing limit"
+    );
+    assert_well_formed_837(&fixed.text);
+    let after = learned.check(&[("demo-claims.837", &fixed.text)], day);
+    let s = &after.summary;
+    assert_eq!(
+        (s.claims, s.fix, s.risk, s.review, s.clear),
+        (26, 0, 0, 5, 21),
+        "nothing left to fix; the Meridian claim sent as new is worth a look"
+    );
+    // The prior authorization number is read back and credited.
+    let cobalt = after.claims.iter().find(|c| c.id == "NS26-030210").unwrap();
+    assert_eq!(cobalt.status, "clear");
+    assert!(
+        cobalt.lines[0]
+            .findings
+            .iter()
+            .any(|f| f.key == "prior_auth_on_claim")
+    );
+    // Only what was fixed changed: every other segment is one of the
+    // original's, as it was.
+    for seg in fixed
+        .text
+        .split('~')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tag = seg.split('*').next().unwrap();
+        if !matches!(tag, "CLM" | "SV1" | "REF" | "LX" | "HL" | "SE") {
+            assert!(sample.contains(&format!("{seg}~")), "{seg}");
+        }
+    }
+
+    // A claims CSV is fixed the same way.
+    let csv = payer_drift::claims::to_csv(&payer_drift::claims::read(&sample).unwrap().claims);
+    let res = learned.check(&[("claims.csv", &csv)], day);
+    let routine = fix::routine_edits(&res);
+    let fixed = fix::apply("claims.csv", &csv, &routine["claims.csv"]).unwrap();
+    assert_eq!(fixed.format, "csv");
+    let after = learned.check(&[("claims.csv", &fixed.text)], day);
+    assert_eq!(after.summary.claims, res.summary.claims - fixed.held.len());
+    assert!(after.summary.fix < res.summary.fix);
+}
+
 fn underpaid(ds: &payer_drift::model::Dataset) -> payer_drift::underpay::Underpaid {
     payer_drift::report::build(ds, &Config::default()).underpaid
 }

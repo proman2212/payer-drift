@@ -254,6 +254,15 @@ async fn check_claims(State(s): State<Shared>, Json(body): Json<CheckBody>) -> R
     out
 }
 
+/// Make the fixes chosen on the check page in the claims files, and send
+/// the corrected files back. Nothing is kept.
+async fn fix_claims(Json(files): Json<Vec<crate::fix::FileEdits>>) -> Response {
+    let mut out = Json(crate::fix::apply_all(&files)).into_response();
+    out.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out
+}
+
 fn worklist_body(g: &Inner) -> serde_json::Value {
     match g.work_file() {
         Some(p) => serde_json::json!({
@@ -356,6 +365,7 @@ pub fn router(state: Shared, loopback: bool) -> Router {
         .route("/api/ingest", post(ingest_file))
         .route("/api/demo", post(load_demo))
         .route("/api/check", post(check_claims))
+        .route("/api/fix", post(fix_claims))
         .route("/api/worklist", get(get_worklist).post(post_worklist))
         .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))

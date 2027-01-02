@@ -15,6 +15,7 @@
 use crate::claims::{self, ClaimIn, LineIn};
 use crate::codes;
 use crate::detect::{Drift, fmt_date, fmt_int, fmt_money};
+use crate::fix::Op;
 use crate::model::{Dataset, display_name};
 use crate::report::Report;
 use crate::rules::{Cond, Facts, Rule, norm_mod};
@@ -452,6 +453,83 @@ pub struct Finding {
     pub sent: Option<String>,
     /// The same finding on different claims shares a key.
     pub key: String,
+    /// Corrections that can be made in the file, the first the usual one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<FixOption>,
+}
+
+/// A correction to make in the file of claims, as [`crate::fix::apply`]
+/// takes it.
+#[derive(Debug, Clone, Serialize)]
+pub struct FixOption {
+    pub label: String,
+    pub ops: Vec<Op>,
+    /// Paperwork that can be made on every claim at once: the frequency
+    /// code, the payer claim number, holding back a duplicate. Coding
+    /// changes, and claims held for a reason someone has to weigh, are
+    /// chosen claim by claim.
+    pub routine: bool,
+    /// The value to ask for before it can be made, as a field label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+}
+
+impl FixOption {
+    fn new(label: String, ops: Vec<Op>, routine: bool) -> FixOption {
+        FixOption {
+            label,
+            ops,
+            routine,
+            ask: None,
+        }
+    }
+
+    fn hold(label: &str, routine: bool) -> FixOption {
+        FixOption::new(label.into(), vec![Op::Hold], routine)
+    }
+
+    fn new_claim(routine: bool) -> FixOption {
+        FixOption::new(
+            "Send as a new claim (frequency code 1)".into(),
+            vec![Op::Frequency { code: "1".into() }],
+            routine,
+        )
+    }
+
+    fn replacement(icn: &str, routine: bool) -> FixOption {
+        FixOption::new(
+            format!("Send as a replacement of {icn} (frequency code 7)"),
+            vec![
+                Op::Frequency { code: "7".into() },
+                Op::PayerRef { value: icn.into() },
+            ],
+            routine,
+        )
+    }
+
+    fn prior_auth(code: &str) -> FixOption {
+        FixOption {
+            label: "Add the prior authorization number".into(),
+            ops: vec![Op::PriorAuth {
+                value: String::new(),
+            }],
+            routine: false,
+            ask: Some(format!("Prior authorization number for {code}")),
+        }
+    }
+
+    /// Leave a line off, or the claim out when it is the only line.
+    fn line_off(c: &ClaimIn, li: usize) -> FixOption {
+        if c.lines.len() <= 1 {
+            FixOption::hold("Leave the claim out of the batch", false)
+        } else {
+            FixOption::new(
+                format!("Leave {} off the claim", c.lines[li].code),
+                vec![Op::RemoveLine { line: li }],
+                false,
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -484,6 +562,8 @@ pub struct ClaimCheck {
     pub at_risk: f64,
     /// fix, risk, review or clear.
     pub status: &'static str,
+    /// Its place among the claims read from its file, which fixes name.
+    pub seq: usize,
     /// Findings about the whole claim.
     pub findings: Vec<Finding>,
     pub lines: Vec<LineCheck>,
@@ -650,8 +730,10 @@ impl Learned {
                         lines: batch.claims.iter().map(|c| c.lines.len()).sum(),
                         warnings: batch.warnings,
                     });
-                    for c in &batch.claims {
-                        claims_out.push(self.check_claim(c, name, as_of, filing));
+                    for (seq, c) in batch.claims.iter().enumerate() {
+                        let mut cc = self.check_claim(c, name, as_of, filing);
+                        cc.seq = seq;
+                        claims_out.push(cc);
                     }
                 }
                 Err(e) => out_files.push(FileRead {
@@ -712,12 +794,14 @@ impl Learned {
         let lines: Vec<LineCheck> = c
             .lines
             .iter()
-            .map(|l| self.check_line(c, l, pi, &payer_name, as_of, filing_ctx.as_ref()))
+            .enumerate()
+            .map(|(li, l)| self.check_line(c, li, l, pi, &payer_name, as_of, filing_ctx.as_ref()))
             .collect();
 
         match pi {
             None => {
                 claim_findings.push(Finding {
+ fixes: Vec::new(),
                 kind: "unknown_payer",
                 severity: "note",
                 title: format!("No remittances from {payer_name} yet"),
@@ -758,6 +842,7 @@ impl Learned {
                     .filter(|d| d.kind == "slowdown" && is_active_worse(d) && &d.payer_id == key)
                 {
                     claim_findings.push(Finding {
+                        fixes: Vec::new(),
                         kind: "slow",
                         severity: "info",
                         title: d.headline.clone(),
@@ -806,14 +891,17 @@ impl Learned {
             expected,
             at_risk: round2(lines.iter().map(|l| l.at_risk).sum()),
             status,
+            seq: 0,
             findings: claim_findings,
             lines,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_line(
         &self,
         c: &ClaimIn,
+        li: usize,
         l: &LineIn,
         pi: Option<usize>,
         payer_name: &str,
@@ -822,13 +910,23 @@ impl Learned {
     ) -> LineCheck {
         let mut findings = Vec::new();
         if let (Some(fc), Some(dos)) = (filing, l.dos)
-            && let Some(f) = filing_finding(fc, dos, as_of, payer_name)
+            && let Some(mut f) = filing_finding(fc, dos, as_of, payer_name)
         {
+            if f.key == "filing_past" {
+                f.fixes = vec![FixOption::hold("Leave the claim out of the batch", false)];
+            }
             findings.push(f);
         }
+        // A prior authorization number on the line, or on the claim.
+        let auth = if l.prior_auth.trim().is_empty() {
+            c.prior_auth.trim()
+        } else {
+            l.prior_auth.trim()
+        };
         let expected = pi.and_then(|p| self.expected(p, l, as_of)).map(round2);
         if l.dos.is_none() {
             findings.push(Finding {
+                fixes: Vec::new(),
                 kind: "missing_dos",
                 severity: "fix",
                 title: "No date of service".into(),
@@ -873,7 +971,21 @@ impl Learned {
                 .filter(|r| r.payer_id == payer.key && r.matches(&facts))
                 .collect();
             for r in &matched {
-                findings.push(rule_finding(r));
+                if r.category == "auth" && !auth.is_empty() {
+                    findings.push(auth_on_claim(
+                        auth,
+                        &l.code,
+                        payer_name,
+                        &r.carc,
+                        r.rate,
+                        Some(r.id.clone()),
+                        r.drift.clone(),
+                    ));
+                    continue;
+                }
+                let mut f = rule_finding(r);
+                f.fixes = rule_fixes(r, c, l, li);
+                findings.push(f);
             }
             for d in self.drifts.iter().filter(|d| {
                 is_active_worse(d)
@@ -884,7 +996,30 @@ impl Learned {
                     // A rule mined from the change says which lines it hits.
                     && !self.rules.iter().any(|r| r.drift.as_deref() == Some(d.id.as_str()))
             }) {
-                findings.push(change_finding(d, &l.code, payer_name));
+                let carc = d.carc.clone().unwrap_or_default();
+                let category = carc
+                    .split_once('-')
+                    .and_then(|(g, r)| codes::denial_category(g, r))
+                    .map_or("other", |k| k.id);
+                if category == "auth" && !auth.is_empty() {
+                    findings.push(auth_on_claim(
+                        auth,
+                        &l.code,
+                        payer_name,
+                        &carc,
+                        d.after.value,
+                        None,
+                        Some(d.id.clone()),
+                    ));
+                    continue;
+                }
+                let mut f = change_finding(d, &l.code, payer_name);
+                match category {
+                    "auth" => f.fixes = vec![FixOption::prior_auth(&l.code)],
+                    "noncovered" => f.fixes = vec![FixOption::line_off(c, li)],
+                    _ => {}
+                }
+                findings.push(f);
             }
             for d in self.drifts.iter().filter(|d| {
                 d.kind == "payment_cut"
@@ -893,6 +1028,7 @@ impl Learned {
                     && d.code.as_deref() == Some(l.code.as_str())
             }) {
                 findings.push(Finding {
+                    fixes: Vec::new(),
                     kind: "fee",
                     severity: "info",
                     title: d.headline.clone(),
@@ -913,6 +1049,7 @@ impl Learned {
             }
             match self.codes.get(&(p, l.code.clone())) {
                 None => findings.push(Finding {
+ fixes: Vec::new(),
                     kind: "new_code",
                     severity: "note",
                     title: format!("First {} billed to {payer_name}", l.code),
@@ -939,6 +1076,7 @@ impl Learned {
                             .any(|r| r.conds.iter().any(|c| matches!(c, Cond::Units(_)))) =>
                 {
                     findings.push(Finding {
+ fixes: Vec::new(),
                         kind: "units",
                         severity: "note",
                         title: format!("More units of {} than {payer_name} has paid", l.code),
@@ -1039,12 +1177,14 @@ impl Learned {
         let paid: f64 = lines.iter().map(|pl| pl.paid).sum();
         let reason = lines.iter().find_map(|pl| pl.reason.clone());
         let date = fmt_date(last.remit);
-        let icn = if last.payer_claim_id.is_empty() {
+        let icn_id = last.payer_claim_id.trim();
+        let icn = if icn_id.is_empty() {
             String::new()
         } else {
-            format!(" {}", last.payer_claim_id)
+            format!(" {icn_id}")
         };
         let base = |kind, severity, title: String, detail: String, action: String| Finding {
+            fixes: Vec::new(),
             kind,
             severity,
             title,
@@ -1103,6 +1243,10 @@ impl Learned {
                 ),
             );
             f.carc = Some("CO-18".into());
+            f.fixes = vec![FixOption::hold("Leave it out of the batch", true)];
+            if !icn_id.is_empty() {
+                f.fixes.push(FixOption::replacement(icn_id, false));
+            }
             return Some(f);
         }
         let mut f = base(
@@ -1125,6 +1269,9 @@ impl Learned {
         );
         f.carc = reason;
         f.worklist = last.worklist.clone();
+        if !icn_id.is_empty() {
+            f.fixes = vec![FixOption::replacement(icn_id, true)];
+        }
         Some(f)
     }
 
@@ -1163,6 +1310,7 @@ impl Learned {
                        title: String,
                        detail: String,
                        action: String| Finding {
+            fixes: Vec::new(),
             kind,
             severity,
             title,
@@ -1256,7 +1404,7 @@ impl Learned {
                 } else {
                     ("replacement (frequency code 7)", "replace")
                 };
-                out.push(finding(
+                let mut f = finding(
                     "replaces_rejected",
                     "fix",
                     format!("Nothing on file to {verb}"),
@@ -1270,7 +1418,13 @@ impl Learned {
                             "{fix} Then send it as a new claim (frequency code 1), without a payer claim number."
                         )
                     },
-                ));
+                );
+                f.fixes = vec![if void {
+                    FixOption::hold("Leave the void out of the batch", true)
+                } else {
+                    FixOption::new_claim(true)
+                }];
+                out.push(f);
                 return out;
             } else {
                 out.push(finding(
@@ -1325,6 +1479,7 @@ impl Learned {
                         },
                     );
                     f.carc = Some("CO-18".into());
+                    f.fixes = vec![FixOption::hold("Leave it out of the batch", true)];
                     out.push(f);
                 }
                 (Some(a), true) if !decided => out.push(finding(
@@ -1386,9 +1541,15 @@ impl Learned {
                     );
                     f.carc = Some("CO-18".into());
                     f.key = "in_process_waiting".into();
+                    f.fixes = vec![FixOption::hold("Leave it out of the batch", true)];
                     out.push(f);
                 }
                 (None, true) if !decided && self.acks => out.push(Finding {
+                    fixes: vec![if overdue {
+                        FixOption::new_claim(false)
+                    } else {
+                        FixOption::hold("Hold it until the payer accepts the claim", false)
+                    }],
                     key: "replaces_unconfirmed".into(),
                     ..finding(
                     "replaces_rejected",
@@ -1433,7 +1594,7 @@ impl Learned {
             if let Some((_, latest)) = known.last().cloned() {
                 let given = norm(&c.original_ref);
                 if given.is_empty() {
-                    out.push(finding(
+                    let mut f = finding(
                         "payer_ref",
                         "risk",
                         "No payer claim number".into(),
@@ -1443,7 +1604,15 @@ impl Learned {
                             if void { "cancels" } else { "replaces" }
                         ),
                         format!("Add {payer}'s claim number {latest} (REF*F8)."),
-                    ));
+                    );
+                    f.fixes = vec![FixOption::new(
+                        format!("Add payer claim number {latest}"),
+                        vec![Op::PayerRef {
+                            value: latest.clone(),
+                        }],
+                        true,
+                    )];
+                    out.push(f);
                 } else if !known.iter().any(|(_, k)| norm(k) == given) {
                     let mut f = finding(
                         "payer_ref",
@@ -1458,6 +1627,13 @@ impl Learned {
                         format!("Use {latest} as the payer claim number (REF*F8)."),
                     );
                     f.key = "payer_ref_mismatch".into();
+                    f.fixes = vec![FixOption::new(
+                        format!("Use payer claim number {latest}"),
+                        vec![Op::PayerRef {
+                            value: latest.clone(),
+                        }],
+                        true,
+                    )];
                     out.push(f);
                 }
             }
@@ -1490,6 +1666,7 @@ fn filing_finding(
         )
     };
     let base = |severity, title: String, detail: String, action: String, key: &str| Finding {
+        fixes: Vec::new(),
         kind: "filing",
         severity,
         title,
@@ -1569,6 +1746,77 @@ fn fmt_money_cents(v: f64) -> String {
     crate::detect::fmt_money_cents(v)
 }
 
+/// What can be changed on a line a rule says is denied: the modifier it
+/// lacks, the units it allows, an authorization, or the line left off.
+fn rule_fixes(r: &Rule, c: &ClaimIn, l: &LineIn, li: usize) -> Vec<FixOption> {
+    let mut out = Vec::new();
+    let mut lacks = false;
+    for cond in &r.conds {
+        match cond {
+            Cond::Lacks(m) => {
+                lacks = true;
+                if l.mods.len() < 4 {
+                    out.push(FixOption::new(
+                        format!("Add modifier {m} to {}", l.code),
+                        vec![Op::AddModifier {
+                            line: li,
+                            modifier: m.clone(),
+                        }],
+                        false,
+                    ));
+                }
+            }
+            Cond::Units(n) if *n > 1 => out.push(FixOption::new(
+                format!("Bill {} units of {}", n - 1, l.code),
+                vec![Op::SetUnits {
+                    line: li,
+                    units: f64::from(n - 1),
+                }],
+                false,
+            )),
+            _ => {}
+        }
+    }
+    if r.category == "auth" {
+        out.push(FixOption::prior_auth(&l.code));
+    }
+    let with = r.conds.iter().any(|c| matches!(c, Cond::With(_)));
+    if r.category == "noncovered" || (lacks && with) {
+        out.push(FixOption::line_off(c, li));
+    }
+    out
+}
+
+/// A line a payer denies without an authorization, sent with one.
+fn auth_on_claim(
+    auth: &str,
+    code: &str,
+    payer: &str,
+    carc: &str,
+    rate: f64,
+    rule: Option<String>,
+    drift: Option<String>,
+) -> Finding {
+    Finding {
+        kind: "prior_auth",
+        severity: "info",
+        title: format!("Prior authorization {auth} is on the claim"),
+        detail: format!(
+            "{payer} denies {} of {code} lines like this with {carc} when the authorization is missing. This one has it: make sure it covers {code} on this date of service.",
+            pct(rate)
+        ),
+        action: String::new(),
+        rate: None,
+        carc: None,
+        rule,
+        drift,
+        worklist: None,
+        sent: None,
+        key: "prior_auth_on_claim".into(),
+        fixes: Vec::new(),
+    }
+}
+
 fn rule_finding(r: &Rule) -> Finding {
     let mut detail = format!(
         "{} denied {} of {} lines like this ({}), against {} of its other lines.",
@@ -1588,6 +1836,7 @@ fn rule_finding(r: &Rule) -> Finding {
         ));
     }
     Finding {
+        fixes: Vec::new(),
         kind: "rule",
         severity: if r.rate >= 0.5 { "fix" } else { "risk" },
         title: r.headline.clone(),
@@ -1616,6 +1865,7 @@ fn change_finding(d: &Drift, code: &str, payer: &str) -> Finding {
         .map(|k| format!(" ({} of {})", fmt_int(k), fmt_int(d.after.n)))
         .unwrap_or_default();
     Finding {
+        fixes: Vec::new(),
         kind: "change",
         severity: if d.after.value >= 0.5 { "fix" } else { "risk" },
         title: d.headline.clone(),

@@ -28,7 +28,14 @@ pub struct ClaimIn {
     /// The payer's claim number a replacement or void refers to (REF*F8).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub original_ref: String,
+    /// The prior authorization number for the whole claim (REF*G1).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prior_auth: String,
     pub lines: Vec<LineIn>,
+    /// Where the claim is in its file: the ordinal of its CLM segment in an
+    /// 837, or of its first row in a CSV. Fixes find it by this.
+    #[serde(skip)]
+    pub pos: usize,
     /// When the claim was sent: the 837's creation date (BHT04), or a
     /// submitted-date column in a CSV.
     #[serde(skip)]
@@ -67,6 +74,14 @@ pub struct LineIn {
     pub units: f64,
     pub billed: f64,
     pub dos: Option<NaiveDate>,
+    /// A prior authorization number for this line alone (REF*G1 in the
+    /// 2400 loop, or a CSV row's).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prior_auth: String,
+    /// Where the line is: the ordinal of its service segment (SV1, SV2 or
+    /// SV3) within its claim in an 837, or its data row in a CSV.
+    #[serde(skip)]
+    pub pos: usize,
 }
 
 /// One file's claims.
@@ -127,7 +142,7 @@ fn x12_date(s: &x12::Segment<'_>) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(v, "%Y%m%d").ok()
 }
 
-fn number(s: &str) -> Option<f64> {
+pub(crate) fn number(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
@@ -163,6 +178,9 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
     // Loop 2320/2330: other payers on a claim, which are not the payer billed.
     let mut other_payer = false;
     let mut dental = 0usize;
+    // Ordinals fixes find claims and lines by.
+    let mut clm_n = 0usize;
+    let mut sv_n = 0usize;
 
     fn finish_line(
         cur: &mut Option<ClaimIn>,
@@ -242,7 +260,10 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
                 other_payer = false;
                 claim_dos = None;
                 let freq = s.comp(5, 3);
+                sv_n = 0;
+                clm_n += 1;
                 cur = Some(ClaimIn {
+                    pos: clm_n - 1,
                     id: s.el(1).to_string(),
                     payer_name: payer.0.clone(),
                     payer_id: payer.1.clone(),
@@ -258,6 +279,17 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
             "REF" if in_claim && line.is_none() && !other_payer && s.el(1) == "F8" => {
                 if let Some(c) = cur.as_mut() {
                     c.original_ref = s.el(2).to_string();
+                }
+            }
+            "REF" if in_claim && !other_payer && s.el(1) == "G1" => {
+                let v = s.el(2).to_string();
+                match line.as_mut() {
+                    Some(l) => l.prior_auth = v,
+                    None => {
+                        if let Some(c) = cur.as_mut() {
+                            c.prior_auth = v;
+                        }
+                    }
                 }
             }
             "DTP" if in_claim => {
@@ -299,6 +331,8 @@ pub fn parse_837(text: &str) -> Result<Batch, String> {
                     .map(|m| m.to_ascii_uppercase())
                     .collect();
                 let l = line.get_or_insert_with(LineIn::default);
+                l.pos = sv_n;
+                sv_n += 1;
                 l.code = code.trim().to_ascii_uppercase();
                 l.mods = mods;
                 l.billed = number(s.el(charge_el)).unwrap_or(0.0);
@@ -364,6 +398,9 @@ pub fn to_837(claims: &[ClaimIn], sender: &str, date: NaiveDate, control: u32) -
             c.id,
             amount(c.billed())
         ));
+        if !c.prior_auth.is_empty() {
+            segs.push(format!("REF*G1*{}", c.prior_auth));
+        }
         if !c.original_ref.is_empty() {
             segs.push(format!("REF*F8*{}", c.original_ref));
         }
@@ -406,7 +443,7 @@ pub fn to_837(claims: &[ClaimIn], sender: &str, date: NaiveDate, control: u32) -
 }
 
 /// Amounts without trailing zeros, as X12 writes them.
-fn amount(v: f64) -> String {
+pub(crate) fn amount(v: f64) -> String {
     let s = format!("{v:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-" {
@@ -420,7 +457,7 @@ fn amount(v: f64) -> String {
 // CSV
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Col {
+pub(crate) enum Col {
     Claim,
     Payer,
     PayerId,
@@ -432,9 +469,10 @@ enum Col {
     Frequency,
     OriginalRef,
     Submitted,
+    PriorAuth,
 }
 
-fn column_for(header: &str) -> Option<Col> {
+pub(crate) fn column_for(header: &str) -> Option<Col> {
     let h = normalize_header(header);
     let c = match h.as_str() {
         "claim_id"
@@ -478,6 +516,16 @@ fn column_for(header: &str) -> Option<Col> {
         | "icn"
         | "original_claim_number"
         | "payer_claim_number" => Col::OriginalRef,
+        "prior_auth"
+        | "prior_authorization"
+        | "prior_auth_number"
+        | "prior_authorization_number"
+        | "authorization"
+        | "authorization_number"
+        | "auth"
+        | "auth_number"
+        | "auth_no"
+        | "pa_number" => Col::PriorAuth,
         "submitted" | "submitted_date" | "submitted_on" | "submission_date" | "date_submitted"
         | "sent" | "sent_date" | "date_sent" | "sent_on" | "bill_date" | "billed_date"
         | "date_billed" | "billed_on" | "claim_date" | "transmission_date" | "batch_date"
@@ -590,6 +638,8 @@ pub fn parse_csv(text: &str) -> Result<Batch, String> {
             units,
             billed,
             dos,
+            prior_auth: get(&row, Col::PriorAuth),
+            pos: n,
         };
         let id = get(&row, Col::Claim);
         let payer_key = if payer_id.is_empty() {
@@ -614,6 +664,7 @@ pub fn parse_csv(text: &str) -> Result<Batch, String> {
                     index.insert((id, payer_key), out.claims.len());
                 }
                 out.claims.push(ClaimIn {
+                    pos: n,
                     id: claim_id,
                     payer_name,
                     payer_id,
@@ -689,6 +740,7 @@ mod tests {
                         units: 4.0,
                         billed: 248.0,
                         dos: Some(d(2026, 12, 15)),
+                        ..Default::default()
                     },
                     LineIn {
                         code: "97140".into(),
@@ -696,6 +748,7 @@ mod tests {
                         units: 1.0,
                         billed: 58.0,
                         dos: Some(d(2026, 12, 15)),
+                        ..Default::default()
                     },
                 ],
                 ..Default::default()
@@ -712,6 +765,7 @@ mod tests {
                     units: 1.0,
                     billed: 165.0,
                     dos: Some(d(2026, 12, 14)),
+                    ..Default::default()
                 }],
                 ..Default::default()
             },

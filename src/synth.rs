@@ -682,6 +682,7 @@ fn write_sent(
                         units: *units,
                         billed: (fee(code).0 * units * 100.0).round() / 100.0,
                         dos: Some(c.dos),
+                        ..Default::default()
                     })
                     .collect(),
                 ..Default::default()
@@ -1494,6 +1495,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
         units,
         billed: (fee(code).0 * units * 100.0).round() / 100.0,
         dos: Some(d(2026, 12, day)),
+        ..Default::default()
     };
     let payer_name = |id: &str| {
         payers()
@@ -1682,6 +1684,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
                         units: l.units,
                         billed: l.charge,
                         dos: l.dos,
+                        ..Default::default()
                     }
                 })
                 .collect(),
@@ -1736,6 +1739,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
                 units: l.units,
                 billed: l.billed,
                 dos: l.dos,
+                ..Default::default()
             })
             .collect(),
         ..Default::default()
@@ -1782,6 +1786,7 @@ pub fn demo_claims(ds: &Dataset) -> Vec<crate::claims::ClaimIn> {
         units,
         billed: (fee(code).0 * units * 100.0).round() / 100.0,
         dos: Some(on),
+        ..Default::default()
     };
     out.insert(8, claim("SMMT7", vec![late("99213", 1.0, d(2026, 9, 8))]));
     // One served late in September: six days left to file.

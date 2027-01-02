@@ -11,6 +11,7 @@ pub mod contract;
 pub mod csv;
 pub mod detect;
 pub mod era;
+pub mod fix;
 pub mod ingest;
 pub mod matching;
 pub mod model;

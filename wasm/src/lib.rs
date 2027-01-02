@@ -15,6 +15,9 @@
 //! the synthetic demo practice, so its claims can be checked too.
 //! `pd_check_filing` sets the filing limits they are checked against, as
 //! the worklist settings' JSON (`{"filing_days": 90, "payer_filing": {}}`).
+//! `pd_fix` makes the fixes chosen in the files, from JSON
+//! (`[{"name", "text", "edits": [{"claim", "id", "ops"}]}]`), and returns the
+//! length of the corrected files' JSON.
 
 use chrono::{DateTime, FixedOffset};
 use payer_drift::check::{Filing, Learned};
@@ -167,6 +170,26 @@ pub unsafe extern "C" fn pd_check_add(
     let text =
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, data_len) }).into_owned();
     ENGINE.with_borrow_mut(|e| e.claims.push((name, text)));
+}
+
+/// Make fixes in files of claims: JSON in, the corrected files' JSON in the
+/// output buffer, its length returned. Nothing learned is needed.
+///
+/// # Safety
+/// The pointer and length must describe an initialized buffer from
+/// `pd_alloc`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pd_fix(data: *const u8, data_len: usize) -> usize {
+    let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let json = match serde_json::from_slice::<Vec<payer_drift::fix::FileEdits>>(bytes) {
+        Ok(files) => serde_json::to_vec(&payer_drift::fix::apply_all(&files)),
+        Err(e) => serde_json::to_vec(&serde_json::json!({ "error": e.to_string() })),
+    }
+    .unwrap_or_default();
+    ENGINE.with_borrow_mut(|e| {
+        e.out = json;
+        e.out.len()
+    })
 }
 
 /// Set the filing limits claims are checked against, from the worklist

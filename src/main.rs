@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use payer_drift::detect::{Config, Drift, fmt_date, fmt_money};
 use payer_drift::{
-    assets, check, era, ingest, matching, model::Dataset, report, server, synth, underpay,
+    assets, check, era, fix, ingest, matching, model::Dataset, report, server, synth, underpay,
     workstate,
 };
 use std::io::IsTerminal;
@@ -143,6 +143,12 @@ enum Cmd {
         /// writes, payer-drift-worklist.json by default).
         #[arg(long, value_name = "FILE")]
         worklist: Option<PathBuf>,
+        /// Write the batch with its routine fixes made (frequency codes,
+        /// payer claim numbers, duplicates held back) to this file, or into
+        /// this folder for several files, and check it again. Coding fixes
+        /// are chosen claim by claim on the dashboard's check page.
+        #[arg(long, value_name = "PATH")]
+        fixed: Option<PathBuf>,
     },
     /// Write a single self-contained HTML report (no server needed).
     Export {
@@ -634,6 +640,73 @@ fn parse_payer_days(s: &str) -> Result<(String, u32), String> {
     Ok((payer.to_string(), days))
 }
 
+/// Whether two paths name the same file.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn print_fixed(
+    results: &[fix::Fixed],
+    after: &check::CheckReport,
+    target: &dyn Fn(&str) -> PathBuf,
+) {
+    let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    for r in results {
+        let dest = if r.text.is_empty() {
+            "nothing left to send, so no file written".to_string()
+        } else {
+            format!("written to {}", target(&r.name).display())
+        };
+        println!("  {}  {}, {dest}", p.c("1", "Routine fixes"), r.name);
+        if r.changes.is_empty() {
+            println!("      {}", p.c("2", "None to make."));
+        }
+        for c in &r.changes {
+            println!("      {}  {}", p.c("1", &c.claim), c.what);
+        }
+        for s in &r.skipped {
+            println!("      {} {s}", p.c("33", "!"));
+        }
+        let claims: std::collections::HashSet<&str> =
+            r.changes.iter().map(|c| c.claim.as_str()).collect();
+        println!(
+            "  {} on {} · {} held back · {} left to send\n",
+            plural(r.changes.len(), "change"),
+            plural(claims.len(), "claim"),
+            plural(r.held.len(), "claim"),
+            plural(r.claims, "claim"),
+        );
+    }
+    let s = &after.summary;
+    let choose: Vec<&check::ClaimCheck> = after
+        .claims
+        .iter()
+        .filter(|c| {
+            c.findings
+                .iter()
+                .chain(c.lines.iter().flat_map(|l| &l.findings))
+                .any(|f| !f.fixes.is_empty())
+        })
+        .collect();
+    if !choose.is_empty() {
+        println!(
+            "  {} have fixes to choose on the dashboard's check page (modifiers, units, lines left off, prior authorizations).",
+            plural(choose.len(), "claim")
+        );
+    }
+    println!(
+        "  After the fixes: {} likely denied · {} at risk · {} to review · {} clear\n",
+        p.c("31", &s.fix.to_string()),
+        p.c("33", &s.risk.to_string()),
+        p.c("36", &s.review.to_string()),
+        p.c("32", &s.clear.to_string()),
+    );
+}
+
 fn print_check(res: &check::CheckReport, all: bool) {
     let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
     let s = &res.summary;
@@ -728,6 +801,20 @@ fn print_check(res: &check::CheckReport, all: bool) {
             }
             if !f.action.is_empty() {
                 println!("{indent}  {} {}", p.c("32", "Fix:"), f.action);
+            }
+            if !f.fixes.is_empty() {
+                let opts: Vec<String> = f
+                    .fixes
+                    .iter()
+                    .map(|o| {
+                        if o.routine {
+                            format!("{} {}", o.label, p.c("2", "(--fixed makes it)"))
+                        } else {
+                            o.label.clone()
+                        }
+                    })
+                    .collect();
+                println!("{indent}  {} {}", p.c("34", "Can fix:"), opts.join(" · "));
             }
         };
         for f in &c.findings {
@@ -1008,6 +1095,7 @@ fn main() -> Result<()> {
             filing_days,
             filing,
             worklist,
+            fixed,
         } => {
             if let Some(p) = worklist.as_deref().filter(|p| !p.exists()) {
                 anyhow::bail!("no worklist file at {}", p.display());
@@ -1050,13 +1138,80 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|(n, t)| (n.as_str(), t.as_str()))
                 .collect();
-            let res = learned.check_with(&files, chrono::Local::now().date_naive(), &limits);
+            let today = chrono::Local::now().date_naive();
+            let res = learned.check_with(&files, today, &limits);
+            let Some(out) = fixed else {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    print_check(&res, all);
+                }
+                if strict && res.summary.fix + res.summary.risk > 0 {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            };
+            // Where each corrected file goes, never over a file checked.
+            let mut names: Vec<&str> = texts.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            if names.len() < texts.len() {
+                anyhow::bail!("two of the files have the same name; fix them one at a time");
+            }
+            let into_dir = texts.len() > 1 || out.is_dir();
+            if into_dir {
+                std::fs::create_dir_all(&out)
+                    .with_context(|| format!("creating {}", out.display()))?;
+            }
+            let target = |name: &str| {
+                if into_dir {
+                    out.join(name)
+                } else {
+                    out.clone()
+                }
+            };
+            for (name, _) in &texts {
+                let t = target(name);
+                if let Some(src) = claims.iter().find(|c| same_file(c, &t)) {
+                    anyhow::bail!(
+                        "--fixed would write over {}; name another file",
+                        src.display()
+                    );
+                }
+            }
+            let routine = fix::routine_edits(&res);
+            let mut results = Vec::new();
+            let mut after_texts: Vec<(String, String)> = Vec::new();
+            for (name, text) in &texts {
+                let edits = routine.get(name).cloned().unwrap_or_default();
+                let r =
+                    fix::apply(name, text, &edits).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+                if !r.text.is_empty() {
+                    std::fs::write(target(name), &r.text)
+                        .with_context(|| format!("writing {}", target(name).display()))?;
+                    after_texts.push((name.clone(), r.text.clone()));
+                }
+                results.push(r);
+            }
+            let after_files: Vec<(&str, &str)> = after_texts
+                .iter()
+                .map(|(n, t)| (n.as_str(), t.as_str()))
+                .collect();
+            let after = learned.check_with(&after_files, today, &limits);
             if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "check": res,
+                        "fixed": results,
+                        "after": after,
+                    }))?
+                );
             } else {
                 print_check(&res, all);
+                print_fixed(&results, &after, &target);
             }
-            if strict && res.summary.fix + res.summary.risk > 0 {
+            if strict && after.summary.fix + after.summary.risk > 0 {
                 std::process::exit(1);
             }
         }

@@ -66,6 +66,8 @@ const ICONS = {
   arrowRight: [["path", { d: "M4 12h15.5" }], ["polyline", { points: "13.5,6 19.5,12 13.5,18" }]],
   arrowUp: [["path", { d: "M7 17 17 7" }], ["polyline", { points: "8,7 17,7 17,16" }]],
   arrowDown: [["path", { d: "M7 7l10 10" }], ["polyline", { points: "17,8 17,17 8,17" }]],
+  wrench: [["path", { d: "M14.6 6.4a4.2 4.2 0 0 0-5.5 5.3L4.3 16.5a1.6 1.6 0 0 0 2.2 2.2l4.8-4.8a4.2 4.2 0 0 0 5.3-5.5l-2.6 2.6-2.2-.5-.5-2.2z" }]],
+  undo: [["polyline", { points: "9,14.5 4.5,10 9,5.5" }], ["path", { d: "M4.5 10h10a5 5 0 0 1 0 10H11" }]],
   sparkle: [["path", { d: "M12 3.2l1.8 5.4 5.5 1.9-5.5 1.9L12 17.8l-1.8-5.4-5.5-1.9 5.5-1.9z" }], ["path", { d: "M19 16.5l.6 1.8 1.8.6-1.8.6-.6 1.8-.6-1.8-1.8-.6 1.8-.6z" }]],
   shield: [["path", { d: "M12 2.8 19.4 5.6v5.9c0 4.6-3.1 8.3-7.4 9.7-4.3-1.4-7.4-5.1-7.4-9.7V5.6z" }], ["polyline", { points: "8.8,12 11,14.2 15.4,9.8" }]],
   ban: [["circle", { cx: 12, cy: 12, r: 9.2 }], ["path", { d: "M5.6 5.6l12.8 12.8" }]],
@@ -204,7 +206,7 @@ const rulesDefaults = () => ({ payer: "all", cat: "all", q: "", sort: "monthly" 
 const upDefaults = () => ({ view: "open", payer: "all", q: "", pattern: null, open: new Set(), shown: 50 });
 const msDefaults = () => ({ view: null, payer: "all", q: "", pattern: null, open: new Set(), shown: 50 });
 const anDefaults = () => ({ range: 12, payer: "all", codesShown: 12 });
-const checkDefaults = () => ({ result: null, view: "todo", payer: "all", q: "", group: null, open: new Set(), shown: 60, autoTried: false, quick: null, quickResult: null });
+const checkDefaults = () => ({ result: null, view: "todo", payer: "all", q: "", group: null, open: new Set(), shown: 60, autoTried: false, quick: null, quickResult: null, files: null, chosen: new Map(), asking: null, fixing: false, fixlog: null, undo: [] });
 
 const state = {
   report: null,
@@ -1810,6 +1812,21 @@ function loadEngine() {
         const now = new Date();
         const len = x.pd_check(now.getTime() / 1000, -now.getTimezoneOffset());
         return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+      },
+      // Make fixes in files of claims: [{ name, text, edits }].
+      fix(files) {
+        if (!x.pd_fix) throw new Error("this engine can’t make fixes; reload the page");
+        const b = enc.encode(JSON.stringify(files));
+        const bp = put(b);
+        let len;
+        try {
+          len = x.pd_fix(bp, b.length);
+        } finally {
+          x.pd_free(bp, b.length);
+        }
+        const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.pd_out_ptr(), len)));
+        if (!Array.isArray(out)) throw new Error(out.error || "the fixes couldn’t be read");
+        return out;
       },
     };
   })();
@@ -4057,11 +4074,30 @@ async function runCheck(files) {
   }
 }
 
-function checkDone(res, ui, files) {
+// `keep`: the same batch checked again (fixed, undone, new filing limits),
+// so what was fixed so far stays.
+/** Make fixes in files of claims: [{ name, text, edits }]. */
+async function runFix(files) {
+  if (state.mode === "server") {
+    const res = await fetch("api/fix", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(files) });
+    if (!res.ok) throw new Error(`the fixes failed (${res.status})`);
+    return res.json();
+  }
+  return (await loadEngine()).fix(files);
+}
+
+function checkDone(res, ui, files, keep = false) {
   const c = state.check;
   c.result = res;
-  // Kept in this tab only, to check again when the filing limits change.
+  // Kept in this tab only: to check again when the filing limits change,
+  // and to make fixes in.
   c.files = files || null;
+  c.chosen = new Map();
+  c.asking = null;
+  if (!keep) {
+    c.fixlog = null;
+    c.undo = [];
+  }
   c.view = res.summary.fix + res.summary.risk ? "todo" : "all";
   c.payer = "all";
   c.q = "";
@@ -4151,7 +4187,7 @@ function checkPage() {
         {},
         el("span", { class: "eyebrow" }, icon("shield", "i sm"), "Claim check"),
         el("h1", {}, "Catch denials ", el("em", {}, "before"), " you send."),
-        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Claims already sent are checked against their 999s and 277CAs too, and every line against its payer’s filing limit. Fix them while they’re still drafts."),
+        el("p", {}, "Drop the claims you’re about to send, an 837 from your billing system or a CSV. Every line is checked against what each payer’s remittances taught: the rules it denies by, what it recently changed, what it already paid and what it has never seen. Claims already sent are checked against their 999s and 277CAs too, and every line against its payer’s filing limit. Make the fixes here and download the corrected batch, ready to send."),
         el(
           "p",
           { class: "source-line" },
@@ -4213,7 +4249,9 @@ function checkPage() {
   page.appendChild(el("section", { class: "card intake check-intake" }, el("div", { class: "intake-drop" }, dz, privacy), quick));
   const results = el("section", { class: "ck-results", "aria-label": "Check results" });
   page.appendChild(results);
-  checkRefs = { page, results, ui, headActions, quick };
+  const fixbar = el("div", { class: "wl-bulk ck-fixbar", role: "region", "aria-label": "Fixes chosen" });
+  page.appendChild(fixbar);
+  checkRefs = { page, results, ui, headActions, quick, fixbar };
   buildQuick(canCheck);
   renderCheckResults();
   if (r.meta.synthetic && !c.result && !c.autoTried && canCheck && sampleText()) {
@@ -4349,7 +4387,7 @@ function renderVerdict(claim) {
 
 /* ------------------------------------------------------------ results */
 
-function findingNode(f, { compact = false } = {}) {
+function findingNode(f, { compact = false, fixCtx = null } = {}) {
   const sev = SEVERITY[f.severity] || SEVERITY.info;
   const showRate = f.rate != null && (f.kind === "rule" || f.kind === "change");
   const links = [
@@ -4369,7 +4407,252 @@ function findingNode(f, { compact = false } = {}) {
       el("p", { class: "f-title" }, f.title.replace(/\.$/, "")),
       !compact && f.detail ? el("p", { class: "f-detail" }, f.detail) : null,
       f.action ? el("p", { class: "f-fix" }, el("b", {}, "Fix: "), f.action) : null,
+      fixCtx && f.fixes?.length ? fixRow(fixCtx.x, f, fixCtx.line) : null,
       links.length ? el("p", { class: "f-links" }, ...links) : null,
+    ),
+  );
+}
+
+/* ---------------------------------------------------------------- fixes */
+
+// One choice per finding: the claim (its file and place in it), the
+// finding, and its line.
+const fixKey = (x, f, line) => [x.file, x.seq, f.key, line ?? "claim"].join("\u0001");
+const FIX_VALUE = /^[A-Za-z0-9./ -]{1,50}$/;
+
+function chooseFix(x, f, line, i, value, { toggle = true } = {}) {
+  const c = state.check;
+  const k = fixKey(x, f, line);
+  const o = f.fixes[i];
+  const cur = c.chosen.get(k);
+  if (toggle && cur && cur.i === i && value == null) c.chosen.delete(k);
+  else c.chosen.set(k, { file: x.file, seq: x.seq, id: x.id, i, label: o.label, routine: o.routine, value: value ?? null, ops: o.ops.map((op) => (op.op === "prior_auth" ? { ...op, value: value ?? "" } : { ...op })) });
+  c.asking = null;
+}
+
+// Every finding on the current results with its claim and line.
+function fixable() {
+  const out = [];
+  for (const x of state.check.result?.claims || []) {
+    for (const f of x.findings) if (f.fixes?.length) out.push({ x, f, line: null });
+    x.lines.forEach((l, i) => { for (const f of l.findings) if (f.fixes?.length) out.push({ x, f, line: i }); });
+  }
+  return out;
+}
+
+function refreshFixes(focusSel) {
+  renderCheckResults();
+  if (focusSel) document.querySelector(focusSel)?.focus({ preventScroll: true });
+}
+
+function fixRow(x, f, line) {
+  const c = state.check;
+  const k = fixKey(x, f, line);
+  const cur = c.chosen.get(k);
+  const row = el("div", { class: "f-fixes", role: "group", "aria-label": "Fixes to make in the file" });
+  f.fixes.forEach((o, i) => {
+    const id = `${k}#${i}`;
+    const on = cur?.i === i;
+    if (o.ask && c.asking === id) {
+      const input = el("input", { class: "search-input fix-input", value: cur?.value || "", placeholder: o.ask, "aria-label": o.ask, maxlength: 50, autocomplete: "off", spellcheck: "false" });
+      input.addEventListener("input", () => input.setCustomValidity(""));
+      row.append(
+        el(
+          "form",
+          {
+            class: "fix-ask",
+            onsubmit: (e) => {
+              e.preventDefault();
+              const v = input.value.trim();
+              if (!FIX_VALUE.test(v)) {
+                input.setCustomValidity("Letters, digits, spaces, hyphens, periods and slashes, up to 50");
+                input.reportValidity();
+                return;
+              }
+              chooseFix(x, f, line, i, v, { toggle: false });
+              refreshFixes(`[data-fix="${CSS.escape(id)}"]`);
+            },
+          },
+          input,
+          el("button", { class: "btn sm primary", type: "submit" }, "Use it"),
+          el("button", { class: "btn ghost sm", type: "button", onclick: () => { c.asking = null; refreshFixes(`[data-fix="${CSS.escape(id)}"]`); } }, "Cancel"),
+        ),
+      );
+      requestAnimationFrame(() => input.focus());
+      return;
+    }
+    row.append(
+      el(
+        "button",
+        {
+          class: `btn sm fix-opt${on ? " on" : ""}`,
+          type: "button",
+          "aria-pressed": on ? "true" : "false",
+          "data-fix": id,
+          title: on ? "Chosen: click to undo the choice" : o.routine ? "Routine paperwork, safe to make" : "A change to how the claim is billed: make sure the notes support it",
+          onclick: () => {
+            if (o.ask && !on) c.asking = id;
+            else chooseFix(x, f, line, i);
+            refreshFixes(`[data-fix="${CSS.escape(id)}"]`);
+          },
+        },
+        icon(on ? "check" : "wrench", "i xs"),
+        on && cur.value ? `${o.label}: ${cur.value}` : o.label,
+        o.routine ? el("span", { class: "fix-tag" }, "Routine") : null,
+      ),
+    );
+  });
+  return row;
+}
+
+// The routine fixes: the first routine option of each finding.
+function routineFixes() {
+  return fixable()
+    .map((r) => ({ ...r, i: r.f.fixes.findIndex((o) => o.routine) }))
+    .filter((r) => r.i >= 0);
+}
+
+function chooseRoutine() {
+  const c = state.check;
+  const list = routineFixes();
+  const all = list.every((r) => c.chosen.get(fixKey(r.x, r.f, r.line))?.i === r.i);
+  for (const r of list) {
+    const k = fixKey(r.x, r.f, r.line);
+    if (all) c.chosen.delete(k);
+    else chooseFix(r.x, r.f, r.line, r.i, null, { toggle: false });
+  }
+  refreshFixes();
+}
+
+// A group's findings the same fix can be made on, with no value to type.
+function groupFixes(g) {
+  const list = fixable().filter((r) => r.f.key === g.key);
+  if (!list.length || list.some((r) => r.f.fixes[0].ask)) return [];
+  const label = list[0].f.fixes[0].label;
+  return list.every((r) => r.f.fixes[0].label === label) ? list : [];
+}
+
+function renderFixBar() {
+  const host = checkRefs?.fixbar;
+  if (!host) return;
+  const c = state.check;
+  const n = c.chosen.size;
+  host.classList.toggle("on", n > 0);
+  host.textContent = "";
+  if (!n) return;
+  const claims = new Set([...c.chosen.values()].map((v) => `${v.file}\u0001${v.seq}`)).size;
+  host.append(
+    el("span", { class: "b-count" }, `${plural(n, "fix", "fixes")} chosen on ${plural(claims, "claim")}`),
+    el("button", { class: "btn primary", type: "button", onclick: applyFixes, disabled: c.fixing ? "" : null }, icon("wrench", "i sm"), c.fixing ? "Making them…" : "Make the fixes"),
+    el("button", { class: "btn ghost", type: "button", onclick: () => { c.chosen = new Map(); c.asking = null; refreshFixes(); } }, "Clear"),
+  );
+}
+
+async function applyFixes() {
+  const c = state.check;
+  if (!c.chosen.size || !c.files || c.fixing) return;
+  c.fixing = true;
+  renderFixBar();
+  try {
+    const byFile = new Map();
+    for (const ch of c.chosen.values()) {
+      if (!byFile.has(ch.file)) byFile.set(ch.file, new Map());
+      const claims = byFile.get(ch.file);
+      if (!claims.has(ch.seq)) claims.set(ch.seq, { claim: ch.seq, id: ch.id, ops: [] });
+      claims.get(ch.seq).ops.push(...ch.ops);
+    }
+    const out = await runFix(c.files.filter((f) => byFile.has(f.name)).map((f) => ({ name: f.name, text: f.text, edits: [...byFile.get(f.name).values()] })));
+    const failed = out.filter((r) => r.error);
+    const done = out.filter((r) => !r.error);
+    const made = done.reduce((n, r) => n + r.changes.length, 0);
+    if (!made) throw new Error([...failed.map((r) => `${r.name}: ${r.error}`), ...done.flatMap((r) => r.skipped)].join("; ") || "nothing was changed");
+    const next = c.files.map((f) => done.find((r) => r.name === f.name) || f).map((f) => ({ name: f.name, text: f.text })).filter((f) => f.text);
+    const log = c.fixlog || { changes: [], held: [], skipped: [] };
+    const undo = [...c.undo, { files: c.files, fixlog: c.fixlog }];
+    const fixlog = {
+      changes: [...log.changes, ...done.flatMap((r) => r.changes.map((ch) => ({ ...ch, file: r.name })))],
+      held: [...log.held, ...done.flatMap((r) => r.held.map((h) => ({ ...h, file: r.name })))],
+      skipped: [...log.skipped, ...done.flatMap((r) => r.skipped), ...failed.map((r) => `${r.name}: ${r.error}`)],
+      emptied: [...(log.emptied || []), ...done.filter((r) => !r.text).map((r) => r.name)],
+    };
+    const res = await runCheck(next);
+    c.undo = undo;
+    c.fixlog = fixlog;
+    checkDone(res, null, next, true);
+    toast(`${plural(made, "change")} made, and checked again`);
+    checkRefs?.results.querySelector(".ck-fixed")?.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "start" });
+  } catch (err) {
+    toast(`Couldn’t make the fixes: ${err.message || err}`);
+  } finally {
+    c.fixing = false;
+    renderFixBar();
+  }
+}
+
+async function undoFixes() {
+  const c = state.check;
+  const prev = c.undo.at(-1);
+  if (!prev) return;
+  try {
+    const res = await runCheck(prev.files);
+    c.undo = c.undo.slice(0, -1);
+    c.fixlog = prev.fixlog;
+    checkDone(res, null, prev.files, true);
+    toast("Last fixes undone");
+  } catch (err) {
+    toast(`Couldn’t undo: ${err.message || err}`);
+  }
+}
+
+// demo-claims.837 → demo-claims-corrected.837
+const fixedName = (name) => (/-corrected(\.[^.]*)?$/.test(name) ? name : name.replace(/(\.[^.]*)?$/, (ext) => `-corrected${ext}`));
+
+function downloadFixed(f) {
+  const csv = !/^\s*(\ufeff)?\s*(ISA|GS|ST)/.test(f.text);
+  const a = el("a", { href: URL.createObjectURL(new Blob([f.text], { type: csv ? "text/csv" : "text/plain" })), download: fixedName(f.name) });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
+}
+
+function fixedCard() {
+  const c = state.check;
+  const log = c.fixlog;
+  if (!log) return null;
+  const byClaim = new Map();
+  for (const ch of log.changes) {
+    const k = `${ch.file}\u0001${ch.claim}`;
+    if (!byClaim.has(k)) byClaim.set(k, { claim: ch.claim, what: [] });
+    byClaim.get(k).what.push(ch.what);
+  }
+  const heldN = log.held.length;
+  const files = c.files || [];
+  return el(
+    "section",
+    { class: "card ck-fixed", "aria-label": "Corrected batch" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("h3", { class: "card-title" }, "Corrected batch"),
+        el("p", { class: "card-sub" }, `${plural(log.changes.length, "change")} on ${plural(byClaim.size, "claim")}${heldN ? `, ${plural(heldN, "claim")} held back` : ""}. Checked again below. Everything else in the file is as it came in.`),
+      ),
+      el(
+        "div",
+        { class: "btn-row" },
+        el("button", { class: "btn", type: "button", onclick: undoFixes, disabled: c.undo.length ? null : "" }, icon("undo", "i sm"), "Undo"),
+        ...files.map((f) => el("button", { class: "btn primary", type: "button", onclick: () => downloadFixed(f) }, icon("download", "i sm"), files.length > 1 ? fixedName(f.name) : `Download ${fixedName(f.name)}`)),
+      ),
+    ),
+    files.length ? null : el("p", { class: "fx-empty" }, "Every claim is held back, so there’s nothing left to send. Undo to bring them back."),
+    el(
+      "details",
+      { class: "fx-list" },
+      el("summary", {}, "What changed"),
+      el("ul", {}, ...[...byClaim.values()].map((v) => el("li", {}, el("span", { class: "mono strong" }, v.claim), el("span", {}, v.what.join(". "), ".")))),
+      log.skipped.length ? el("p", { class: "fx-skipped" }, icon("alert", "i xs"), `Not made: ${log.skipped.join("; ")}.`) : null,
     ),
   );
 }
@@ -4413,10 +4696,16 @@ function renderCheckResults() {
   host.textContent = "";
   headActions.textContent = "";
   const res = state.check.result;
+  renderFixBar();
   if (!res) return;
   const s = res.summary;
   if (res.claims.length) {
+    const routine = routineFixes();
+    const allRoutine = routine.length && routine.every((r) => state.check.chosen.get(fixKey(r.x, r.f, r.line))?.i === r.i);
     headActions.append(
+      routine.length
+        ? el("button", { class: `btn${allRoutine ? " on" : ""}`, type: "button", onclick: chooseRoutine, "aria-pressed": allRoutine ? "true" : "false", title: "Frequency codes, payer claim numbers, and duplicates held back. Coding fixes are chosen claim by claim." }, icon(allRoutine ? "check" : "wrench", "i sm"), allRoutine ? `${plural(routine.length, "routine fix", "routine fixes")} chosen` : `Choose ${plural(routine.length, "routine fix", "routine fixes")}`)
+        : null,
       el("button", { class: "btn", type: "button", onclick: openFilingSettings, title: "Days from the date of service to get a claim to each payer" }, icon("clock", "i sm"), "Filing limits"),
       el("button", { class: "btn", type: "button", onclick: copyFixList, disabled: s.fix + s.risk + s.review ? null : "" }, icon("copy", "i sm"), "Copy fix list"),
       el("button", { class: "btn", type: "button", onclick: exportCheck }, icon("download", "i sm"), "Export CSV"),
@@ -4426,6 +4715,11 @@ function renderCheckResults() {
   const notes = problems.length
     ? el("details", { class: "card ck-notes" }, el("summary", {}, icon("alert", "i sm"), `Reading notes for ${plural(problems.length, "file")}`), el("ul", { class: "notes muted" }, ...problems.flatMap((f) => f.warnings.slice(0, 8).map((w) => el("li", {}, el("span", { class: "mono" }, f.name), `: ${w}`)))))
     : null;
+  const fixed = fixedCard();
+  if (!res.claims.length && fixed) {
+    host.append(fixed);
+    return;
+  }
   if (!res.claims.length) {
     host.append(el("div", { class: "card empty-state" }, el("h2", {}, "No claims could be read"), el("p", {}, "Payer Drift reads 837P and 837I batches, and CSVs with a payer and a procedure code on each row. Download the CSV template to see the columns.")), notes || "");
     return;
@@ -4444,6 +4738,7 @@ function renderCheckResults() {
       tile("Clear to send", "checkCircle", fmtInt(s.clear), null, `${fmtPct(s.claims ? s.clear / s.claims : 0, 0)} of the batch · ${plural(s.lines, "line")} in all`),
     ),
   );
+  if (fixed) host.appendChild(fixed);
   if (notes) host.appendChild(notes);
 
   const groups = s.groups.slice(0, 8);
@@ -4462,7 +4757,7 @@ function renderCheckResults() {
               "li",
               { class: `ck-group sev-${g.severity}${c.group === g.key ? " is-on" : ""}` },
               el("span", { class: "g-sev", title: SEVERITY[g.severity].label }, icon(SEVERITY[g.severity].icon, "i sm")),
-              el("div", { class: "g-main" }, el("p", { class: "g-title" }, g.title.replace(/\.$/, "")), g.action ? el("p", { class: "g-fix" }, g.action) : null),
+              el("div", { class: "g-main" }, el("p", { class: "g-title" }, g.title.replace(/\.$/, "")), g.action ? el("p", { class: "g-fix" }, g.action) : null, groupFixButton(g)),
               el("div", { class: "g-figs" }, el("strong", {}, plural(g.claims, "claim")), el("span", {}, g.at_risk >= 0.5 ? `${fmtMoney(g.at_risk)} at risk` : g.kind === "duplicate" ? "Don’t resend" : SEVERITY[g.severity].label)),
               el(
                 "div",
@@ -4483,6 +4778,33 @@ function renderCheckResults() {
   checkRefs.tableHost = tableHost;
   buildCheckToolbar(toolbar);
   renderCheckTable();
+}
+
+// Choose a group's fix on every claim it touches.
+function groupFixButton(g) {
+  const list = groupFixes(g);
+  if (!list.length) return null;
+  const c = state.check;
+  const label = list[0].f.fixes[0].label;
+  const all = list.every((r) => c.chosen.get(fixKey(r.x, r.f, r.line))?.i === 0);
+  return el(
+    "button",
+    {
+      class: `link-btn g-apply${all ? " on" : ""}`,
+      type: "button",
+      "aria-pressed": all ? "true" : "false",
+      onclick: () => {
+        for (const r of list) {
+          if (all) c.chosen.delete(fixKey(r.x, r.f, r.line));
+          else chooseFix(r.x, r.f, r.line, 0, null, { toggle: false });
+        }
+        refreshFixes(`.g-apply[data-group="${CSS.escape(g.key)}"]`);
+      },
+      "data-group": g.key,
+    },
+    icon(all ? "check" : "wrench", "i xs"),
+    all ? `Chosen: ${label}${list.length > 1 ? ` on all ${list.length}` : ""}` : `${label}${list.length > 1 ? ` on all ${list.length}` : ""}`,
+  );
 }
 
 function buildCheckToolbar(host) {
@@ -4574,12 +4896,12 @@ function claimDetail(x) {
         el("span", { class: "muted" }, procedureLabel(l.code)),
         el("span", { class: "l-money" }, `${fmtMoney(l.billed, { cents: true })} billed`, l.expected != null ? ` · expect ${fmtMoney(l.expected, { cents: true })}` : "", l.dos && l.dos !== x.dos ? ` · ${fmtDate(l.dos)}` : ""),
       ),
-      l.findings.length ? el("div", { class: "l-findings" }, ...l.findings.map((f) => findingNode(f))) : el("p", { class: "l-ok" }, icon("check", "i xs"), "Nothing flagged on this line"),
+      l.findings.length ? el("div", { class: "l-findings" }, ...l.findings.map((f) => findingNode(f, { fixCtx: { x, line: i } }))) : el("p", { class: "l-ok" }, icon("check", "i xs"), "Nothing flagged on this line"),
     );
   return el(
     "div",
     { class: "ck-detail" },
-    x.findings.length ? el("div", { class: "l-findings claim-level" }, ...x.findings.map((f) => findingNode(f))) : null,
+    x.findings.length ? el("div", { class: "l-findings claim-level" }, ...x.findings.map((f) => findingNode(f, { fixCtx: { x, line: null } }))) : null,
     ...x.lines.map(lineBlock),
   );
 }
@@ -5376,7 +5698,7 @@ async function recheckClaims() {
   const c = state.check;
   if (!c.files) return;
   try {
-    checkDone(await runCheck(c.files), null, c.files);
+    checkDone(await runCheck(c.files), null, c.files, true);
   } catch {
     // The old results stay; checking again by hand shows the error.
   }
