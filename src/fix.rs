@@ -724,10 +724,10 @@ fn fix_837(text: &str, batch: &Batch, plans: &BTreeMap<usize, Plan>) -> Result<S
             let mut had_c = vec![false; hls.len()];
             let mut live_c = vec![false; hls.len()];
             for (x, &h) in hls.iter().enumerate() {
-                for j in h..end_of(h) {
-                    if doc.segs[j].id == "CLM" {
+                for seg in &doc.segs[h..end_of(h)] {
+                    if seg.id == "CLM" {
                         had_c[x] = true;
-                        live_c[x] |= doc.segs[j].live;
+                        live_c[x] |= seg.live;
                     }
                 }
             }
